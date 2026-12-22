@@ -1,0 +1,23 @@
+#include <windows.h>
+#include "resource.h"
+
+IDI_APP_ICON ICON "app.ico"
+IDR_WEBVIEW2_LOADER RCDATA "WebView2Loader.dll"
+
+IDR_WEB_INDEX RCDATA "web\\index.html"
+IDR_WEB_STYLE RCDATA "web\\style.css"
+IDR_WEB_DATA RCDATA "web\\data.js"
+IDR_WEB_MONACO_SETUP RCDATA "web\\monaco-setup.js"
+IDR_WEB_APP RCDATA "web\\app.js"
+IDR_WEB_ICON_SOLAR RCDATA "web\\vendor\\icons\\solar_icons.png"
+IDR_WEB_ICON_ROBLOX RCDATA "web\\vendor\\icons\\roblox_icons.png"
+IDR_WEB_ICON_MARK RCDATA "web\\vendor\\icons\\orion_mark.png"
+IDR_WEB_ROBLOX_ICON_NAMES RCDATA "web\\vendor\\icons\\roblox_icon_names.js"
+IDR_WEB_APP_ICON RCDATA "web\\vendor\\icons\\orion_app_icon.png"
+
+IDR_MONACO_LOADER RCDATA "web\\vendor\\monaco\\vs\\loader.min.js"
+IDR_MONACO_EDITOR_MAIN_JS RCDATA "web\\vendor\\monaco\\vs\\editor\\editor.main.js"
+IDR_MONACO_EDITOR_MAIN_CSS RCDATA "web\\vendor\\monaco\\vs\\editor\\editor.main.css"
+IDR_MONACO_EDITOR_MAIN_NLS RCDATA "web\\vendor\\monaco\\vs\\editor\\editor.main.nls.js"
+IDR_MONACO_LUA RCDATA "web\\vendor\\monaco\\vs\\basic-languages\\lua\\lua.js"
+IDR_MONACO_CODICON_TTF RCDATA "web\\vendor\\monaco\\vs\\base\\browser\\ui\\codicons\\codicon\\codicon.ttf"

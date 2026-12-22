@@ -1,0 +1,43 @@
+# Build outputs
+build/
+**/build/
+**/obj/
+**/bin/
+**/x64/
+**/.vs/
+
+# Compiler / linker intermediates
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.iobj
+*.ipdb
+*.tlog
+*.lastbuildstate
+*.recipe
+*.cache
+*.FileListAbsolute.txt
+*.res
+*.aps
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.user
+*.suo
+*.vcxproj.user
+
+# Logs and scratch
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
+__pycache__/
+*.pyc
+
+# Local full-suite folders / user archives (not part of the OrionUI repository)
+/OrionModule/
+/Emulator/
+/OrionUI.zip

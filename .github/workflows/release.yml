@@ -1,0 +1,108 @@
+name: Build & Release OrionUI
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve release version and check tag
+        id: version
+        shell: pwsh
+        run: |
+          $ver = ""
+          if (Test-Path "RELEASE_VERSION") {
+            $ver = (Get-Content "RELEASE_VERSION" -Raw).Trim().TrimStart('v')
+          }
+          if (-not $ver) { throw "Could not resolve release version from RELEASE_VERSION" }
+
+          $tag = "v$ver"
+          git fetch --tags --force | Out-Null
+          $existing = git tag --list $tag
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          if ($existing) {
+            "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "Tag $tag already exists. Skipping release (release version was not increased)."
+          } else {
+            "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "New release version $ver. Will build and publish $tag."
+          }
+
+      - name: Setup MSBuild
+        if: steps.version.outputs.should_release == 'true'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build OrionUI (Release | x64)
+        if: steps.version.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Toolset v143
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exe = "build/bin/x64/Release/OrionUI.exe"
+          if (-not (Test-Path $exe)) { throw "Missing build output: $exe" }
+          $size = (Get-Item $exe).Length
+          Write-Host ("{0}  ({1:N1} MB)" -f $exe, ($size / 1MB))
+
+      - name: Package release assets
+        if: steps.version.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $stage = "dist/OrionExecutor-v$ver-win64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "build/bin/x64/Release/OrionUI.exe" "$stage/OrionUI.exe"
+          Copy-Item "README.md" "$stage/README.md"
+
+          $hashes = @()
+          $h = (Get-FileHash "$stage/OrionUI.exe" -Algorithm SHA256).Hash.ToLower()
+          $hashes += "$h  OrionUI.exe"
+          $hashes | Out-File -FilePath "$stage/SHA256SUMS.txt" -Encoding ascii
+
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/OrionExecutor-v$ver-win64.zip" -Force
+          Copy-Item "$stage/SHA256SUMS.txt" "dist/SHA256SUMS.txt"
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize
+
+      - name: Upload workflow artifact
+        if: steps.version.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrionExecutor-v${{ steps.version.outputs.version }}-win64
+          path: |
+            dist/OrionExecutor-v${{ steps.version.outputs.version }}-win64.zip
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Orion Executor ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            dist/OrionExecutor-v${{ steps.version.outputs.version }}-win64.zip
+            dist/SHA256SUMS.txt

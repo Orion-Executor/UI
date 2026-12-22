@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Orion</title>
+  <link rel="icon" type="image/png" href="vendor/icons/orion_app_icon.png">
+  <link rel="stylesheet" href="vendor/monaco/vs/editor/editor.main.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="splash" class="splash" aria-hidden="true">
+    <div class="splash-stage">
+      <span class="splash-orbit splash-orbit-a"></span>
+      <span class="splash-orbit splash-orbit-b"></span>
+      <span class="splash-glow"></span>
+      <img class="splash-icon" src="vendor/icons/orion_app_icon.png" alt="">
+    </div>
+    <div class="splash-title">ORION</div>
+    <div class="splash-sub" id="splashStatus">Preparing your workspace</div>
+    <div class="splash-bar"><span></span></div>
+  </div>
+  <div id="app" class="shell">
+    <header class="topbar" id="topbar">
+      <div class="topbar-left">
+        <div class="brand"><img class="brand-icon" src="vendor/icons/orion_app_icon.png" alt=""><span>ORION</span></div>
+        <div class="version-pill" id="versionPill">v1.5.6</div>
+        <div class="update-status" id="updateStatus"><span class="dot green"></span><span>Up to date</span></div>
+      </div>
+
+      <nav class="nav" id="nav">
+        <div class="nav-pill" id="navPill"></div>
+        <button class="nav-item active" data-view="editor">
+          <span class="si si-code"></span>
+          <span>Editor</span>
+        </button>
+        <button class="nav-item" data-view="output">
+          <span class="si si-terminal"></span>
+          <span>Output</span>
+        </button>
+        <button class="nav-item" data-view="scripts">
+          <span class="si si-globe"></span>
+          <span>Scripts</span>
+        </button>
+        <button class="nav-item" data-view="explorer">
+          <span class="si si-tree"></span>
+          <span>Explorer</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="si si-settings"></span>
+          <span>Settings</span>
+        </button>
+        <button class="nav-item" data-view="instances">
+          <span class="si si-pulse"></span>
+          <span>Instances</span>
+        </button>
+      </nav>
+
+      <div class="win-controls">
+        <button id="winMin" class="win-btn" title="Hide (Insert)">
+          <span class="si si-minimize"></span>
+        </button>
+        <button id="winClose" class="win-btn danger" title="Close">
+          <span class="si si-close"></span>
+        </button>
+      </div>
+    </header>
+
+    <div class="body">
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-search">
+          <span class="si si-search"></span>
+          <input id="sidebarSearch" type="text" placeholder="Search scripts..." spellcheck="false">
+        </div>
+        <div id="sidebarList" class="sidebar-list"></div>
+      </aside>
+
+      <main class="app-main" id="main">
+        <section id="view-editor" class="view active">
+          <div id="tabstrip" class="tabstrip"></div>
+          <div class="toolbar" id="editorToolbar">
+            <button id="btnExecute" class="accent-btn">
+              <span class="si si-play si-12"></span>
+              <span id="btnExecuteLabel">Execute All</span>
+            </button>
+            <button id="btnExecMode" class="chip-btn" title="Execution target: all connected instances (click to cycle All / Selected / Current)">All</button>
+            <button id="btnClear" class="ghost-btn">
+              <span class="si si-delete"></span>
+              Clear
+            </button>
+            <button id="btnOpen" class="ghost-btn">
+              <span class="si si-folder"></span>
+              Open
+            </button>
+            <button id="btnSave" class="ghost-btn">
+              <span class="si si-save"></span>
+              Save
+            </button>
+            <button id="btnCopy" class="ghost-btn">
+              <span class="si si-copy"></span>
+              Copy
+            </button>
+            <button id="btnPasteRun" class="ghost-btn icon-only" title="Execute clipboard">
+              <span class="si si-clipboard"></span>
+            </button>
+            <div class="toolbar-spacer"></div>
+            <button id="injectBtn" class="inject-btn" title="Inject Module.dll into RobloxPlayerBeta.exe">
+              <span class="si si-plug si-14"></span>
+              <span id="injectLabel">Inject</span>
+            </button>
+            <span id="injectDot" class="status-dot" title="Injection status"></span>
+          </div>
+          <div class="editor-card">
+            <div id="monaco"></div>
+            <textarea id="editorFallback" spellcheck="false" placeholder="Loading editor..."></textarea>
+          </div>
+          <div class="game-console" id="gameConsole">
+            <div class="gc-head">
+              <span class="gc-title">OUTPUT</span>
+              <div class="spacer"></div>
+              <button id="gcClear" class="gc-btn" title="Clear output">Clear</button>
+              <button id="gcToggle" class="gc-btn gc-toggle" title="Collapse / expand">▾</button>
+            </div>
+            <div class="gc-scroll" id="gcScroll"><div class="gc-empty">Game prints, warnings and errors appear here.</div></div>
+          </div>
+        </section>
+
+        <section id="view-output" class="view"></section>
+        <section id="view-scripts" class="view"></section>
+        <section id="view-explorer" class="view"></section>
+        <section id="view-settings" class="view"></section>
+        <section id="view-instances" class="view"></section>
+      </main>
+    </div>
+
+    <footer class="statusbar">
+      <div class="status-left">ORION</div>
+      <div class="status-center" id="statusPos"></div>
+      <div class="status-right" id="statusVersion">v1.5.6</div>
+      <div class="resize-grip" aria-hidden="true"><i></i><i></i><i></i></div>
+    </footer>
+  </div>
+
+  <div id="floatingLayer"></div>
+  <div id="toastRoot" class="toast-root"></div>
+
+  <script src="vendor/monaco/vs/loader.min.js"></script>
+  <script src="vendor/icons/roblox_icon_names.js"></script>
+  <script src="data.js"></script>
+  <script src="monaco-setup.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
