@@ -95,8 +95,8 @@ Output:
 - Release version lives in `RELEASE_VERSION` at the repository root (currently `1.0.0`). The in-app/module version (`ORION_VERSION`) is independent.
 - `.github/workflows/release.yml` runs on every push to `main` (and `workflow_dispatch`). It reads `RELEASE_VERSION`, checks whether tag `v<version>` exists, and when the tag is new:
   1. builds `OrionUI.sln` on `windows-2022` (`build.ps1 -Toolset v143`),
-  2. packages `OrionUI.exe`, `README.md` and `SHA256SUMS.txt` into `OrionExecutor-v<version>-win64.zip` (UI only — runtime sidecar DLLs are distributed separately),
-  3. publishes a GitHub Release named **Orion Executor v<version>** with that zip and checksums.
+  2. prepares the standalone `OrionUI.exe` (no zip) plus `SHA256SUMS.txt` (UI only — runtime sidecar DLLs are distributed separately),
+  3. publishes a GitHub Release named **OrionUI v<version>** with `OrionUI.exe` and checksums attached directly.
 - To publish a new release, bump `RELEASE_VERSION` (e.g. `1.0.0` → `1.0.1`) and push to `main`.
 
 ## Diagnostics

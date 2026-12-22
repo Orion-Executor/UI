@@ -65,33 +65,25 @@ jobs:
           $size = (Get-Item $exe).Length
           Write-Host ("{0}  ({1:N1} MB)" -f $exe, ($size / 1MB))
 
-      - name: Package release assets
+      - name: Prepare release assets
         if: steps.version.outputs.should_release == 'true'
         shell: pwsh
         run: |
-          $ver = "${{ steps.version.outputs.version }}"
-          $stage = "dist/OrionExecutor-v$ver-win64"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item "build/bin/x64/Release/OrionUI.exe" "dist/OrionUI.exe"
+          Copy-Item "README.md" "dist/README.md"
 
-          Copy-Item "build/bin/x64/Release/OrionUI.exe" "$stage/OrionUI.exe"
-          Copy-Item "README.md" "$stage/README.md"
-
-          $hashes = @()
-          $h = (Get-FileHash "$stage/OrionUI.exe" -Algorithm SHA256).Hash.ToLower()
-          $hashes += "$h  OrionUI.exe"
-          $hashes | Out-File -FilePath "$stage/SHA256SUMS.txt" -Encoding ascii
-
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/OrionExecutor-v$ver-win64.zip" -Force
-          Copy-Item "$stage/SHA256SUMS.txt" "dist/SHA256SUMS.txt"
+          $h = (Get-FileHash "dist/OrionUI.exe" -Algorithm SHA256).Hash.ToLower()
+          "$h  OrionUI.exe" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
           Get-ChildItem dist | Format-Table Name, Length -AutoSize
 
       - name: Upload workflow artifact
         if: steps.version.outputs.should_release == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: OrionExecutor-v${{ steps.version.outputs.version }}-win64
+          name: OrionUI-v${{ steps.version.outputs.version }}-win64
           path: |
-            dist/OrionExecutor-v${{ steps.version.outputs.version }}-win64.zip
+            dist/OrionUI.exe
             dist/SHA256SUMS.txt
           retention-days: 30
 
@@ -100,9 +92,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          name: Orion Executor ${{ steps.version.outputs.tag }}
+          name: OrionUI ${{ steps.version.outputs.tag }}
           generate_release_notes: true
           make_latest: true
           files: |
-            dist/OrionExecutor-v${{ steps.version.outputs.version }}-win64.zip
+            dist/OrionUI.exe
             dist/SHA256SUMS.txt
