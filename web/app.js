@@ -79,7 +79,8 @@
       mcp: false,
       logs: false,
       oth: true,
-      raknet: true,
+      raknet: false,
+      net: false,
       autoUpdate: false,
       theme: 'Dark',
       asciiEffect: 'Swell',
@@ -646,7 +647,7 @@
     if (st.version) state.version = st.version;
     if (st.settings && typeof st.settings === 'object') {
       const s = st.settings;
-      for (const k of ['antiAfk', 'autoExec', 'internalUI', 'fpsOverlay', 'mcp', 'logs', 'oth', 'raknet', 'autoUpdate']) {
+      for (const k of ['antiAfk', 'autoExec', 'internalUI', 'fpsOverlay', 'mcp', 'logs', 'oth', 'raknet', 'net', 'autoUpdate']) {
         if (typeof s[k] === 'boolean') state.settings[k] = s[k];
       }
       if (typeof s.toggleKey === 'string' && s.toggleKey) state.toggleKey = s.toggleKey;
@@ -2371,6 +2372,7 @@
       html += '<div class="section-label">LIBRARIES</div><div class="settings-card">' +
         toggleRow('oth', 'OTH library', 'Applies next inject / teleport; hookfunction stays enabled') +
         toggleRow('raknet', 'RakNet library', 'Applies next inject / teleport; packet hooks stay off when disabled') +
+        toggleRow('net', 'Net library', 'Volt-style packet API; applies next inject / teleport; off by default') +
         '</div>';
     } else if (tab.id === 'emulator') {
       const cfg = state.emulatorConfig;
@@ -2457,7 +2459,7 @@
       // groups are rendered right after DOM insertion so search input keeps focus
       setTimeout(renderBlocklistGroups, 0);
     } else if (tab.id === 'about') {
-      const ver = state.version || '1.5.6';
+      const ver = state.version || '1.5.10';
       html += '<div class="section-label">ABOUT</div><div class="settings-card padded">' +
         '<div class="about-hero"><div class="about-mark" style="background:transparent;padding:0"><img class="about-mark-img" src="vendor/icons/orion_logo.png" alt="Orion"></div><div><div class="about-title">Orion v' + esc(ver) + '</div>' +
         '<div class="about-sub">Built for the Roblox client</div></div></div>' +
@@ -2628,7 +2630,7 @@
     }, 350);
   }
 
-  const BRIDGE_SETTING_KEYS = ['antiAfk', 'autoExec', 'internalUI', 'fpsOverlay', 'mcp', 'logs', 'oth', 'raknet', 'autoUpdate'];
+  const BRIDGE_SETTING_KEYS = ['antiAfk', 'autoExec', 'internalUI', 'fpsOverlay', 'mcp', 'logs', 'oth', 'raknet', 'net', 'autoUpdate'];
 
   function handleSettingChanged(key) {
     const value = !!state.settings[key];
@@ -4924,7 +4926,7 @@
       const statusSub = $('bootStatusSub');
       const stage = $('bootStage');
       const fill = $('bootFill');
-      if (subtitle) subtitle.textContent = 'Orion for Windows   ·   version ' + (state.version || '1.5.6');
+      if (subtitle) subtitle.textContent = 'Orion for Windows   ·   version ' + (state.version || '1.5.10');
       const bootCanvas = $('bootAscii');
       if (bootCanvas && window.OrionAscii) {
         window.OrionAscii.create(bootCanvas, {
