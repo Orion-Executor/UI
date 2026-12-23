@@ -37,6 +37,7 @@
         lastPlaceId: state.lastPlaceId || 0,
         activity: state.activity || {},
         recentGames: state.recentGames || [],
+        rejoinAccountId: state.rejoinAccountId == null ? null : String(state.rejoinAccountId),
       }));
     } catch (_) {}
     // Persist editor tabs to the shared tabs.json used by the module.
@@ -57,6 +58,9 @@
     lastPlaceId: 0,
     activity: {},
     recentGames: [],
+    rejoinAccountId: null,
+    homeAccountMenuOpen: false,
+    rejoinBusyPlaceId: 0,
     gameInfo: {},
     homeThumb: {},
     homeReleases: null,
@@ -104,9 +108,16 @@
     fpsCap: 0,
     disable3d: false,
     updateStatus: 'Up to date',
+    robloxInstall: { busy: false, stage: '', message: '', error: '', warning: '', version: '', percent: 0 },
+    robloxVersions: { loading: false, loaded: false, at: 0, entries: [], error: '' },
+    robloxVersionMenuOpen: false,
+    robloxSelectedVersion: '',
+    robloxCustomVersionOpen: false,
+    robloxCustomVersion: '',
     setup: {
       open: false, step: 'pick', folders: [], selected: '', loading: false,
-      emuState: 'idle', modState: 'idle', emuMsg: '', modMsg: '', error: '', busy: false,
+      emuState: 'idle', modState: 'idle', emuMsg: '', modMsg: '', emuProgress: 0, modProgress: 0,
+      error: '', busy: false,
     },
     settingsSection: 0,
     saveInstance: {
@@ -178,6 +189,8 @@
       loading: false,
       expanded: new Set(['game', 'game.Workspace', 'game.Workspace.Map', 'game.Players', 'game.ReplicatedStorage']),
       selected: 'game.Workspace',
+      selectedPath: 'game.Workspace',
+      treeSig: '',
       filter: '',
       propsOpen: true,
       propsFilter: '',
@@ -248,6 +261,7 @@
       if (saved.activity && typeof saved.activity === 'object') state.activity = saved.activity;
       if (Array.isArray(saved.recentGames))
         state.recentGames = saved.recentGames.filter((g) => g && Number(g.placeId) > 0).slice(0, 8);
+      if (typeof saved.rejoinAccountId === 'string') state.rejoinAccountId = saved.rejoinAccountId;
       if (saved.saveInstance && typeof saved.saveInstance === 'object')
         Object.assign(state.saveInstance, saved.saveInstance);
       if (Array.isArray(saved.autoexecScripts) && saved.autoexecScripts.length)
@@ -354,6 +368,7 @@
     announcedBatches: new Set(),
     batchesSeeded: false,
     seenInstances: new Set(),
+    clientOrder: [],
     instancesSig: '',
     logsSig: '',
     instancesFetching: false,
@@ -367,6 +382,8 @@
     emuChecked: false,
     moduleChecked: false,
     launching: false,
+    moduleProgress: { busy: false, percent: 0, message: '' },
+    emulatorProgress: { busy: false, percent: 0, message: '' },
   };
 
   const rpcPending = new Map();
@@ -422,6 +439,47 @@
       document.body.classList.toggle('is-maximized', !!data.maximized);
       return;
     }
+    if (data.type === 'robloxVersions') {
+      resolveRpc(data);
+      return;
+    }
+    if (data.type === 'robloxReinstall') {
+      if (data.action === 'progress') {
+        state.robloxInstall = Object.assign({}, state.robloxInstall || {}, {
+          busy: true, stage: data.stage || '', message: data.message || 'Installing Roblox...',
+          percent: Number(data.percent) || 0, error: '', warning: '',
+        });
+        setScopedProgress('roblox', state.robloxInstall.percent, state.robloxInstall.message);
+        return;
+      }
+      const ok = !!data.ok;
+      state.robloxInstall = {
+        busy: false, stage: '', percent: 100,
+        message: ok ? (data.message || 'Roblox reinstalled') : '',
+        error: ok ? '' : (data.error || data.message || 'Roblox reinstall failed'),
+        warning: data.warning || '', version: data.displayVersion || '',
+      };
+      resolveRpc(data);
+      if (ok) {
+        toast('Roblox', data.message || 'Roblox reinstalled', 'success');
+        if (data.warning) {
+          addLog('WARN', 'Roblox', data.warning);
+          toast('Roblox', data.warning, 'error');
+        }
+        if (data.versionFolder) {
+          state.robloxSelectedVersion = String(data.versionFolder);
+          state.robloxCustomVersionOpen = false;
+          state.robloxCustomVersion = '';
+        }
+        loadRobloxVersionCatalog(true);
+        rpc('emulator:state', {}, 8000).catch(() => {});
+        post({ type: 'procs', id: 0 });
+      } else {
+        toast('Roblox', data.error || data.message || 'Roblox reinstall failed', 'error');
+      }
+      refreshCurrentViewForRobloxUI();
+      return;
+    }
     if (data.type === 'clipboard') {
       const cb = state.pendingClipboard;
       state.pendingClipboard = null;
@@ -460,7 +518,7 @@
       if (data.emulator) applyEmulatorInstall(data.emulator);
       if (data.bridge && !integ.bridgeOnline && !integ.connecting) tryBridgeConnect();
       else if (!data.bridge && integ.bridgeOnline && !integ.connecting) setBridgeOffline('Orion bridge disconnected');
-      const sig = integ.procs.map((p) => [p.pid, p.injected ? 1 : 0, p.title || '', p.startTime || 0,
+      const sig = integ.procs.slice().sort((a, b) => Number(a.pid || 0) - Number(b.pid || 0)).map((p) => [p.pid, p.injected ? 1 : 0, p.title || '', p.startTime || 0,
         p.username || '', p.displayName || '', p.avatarUrl || '', p.userId || 0, p.placeId || 0].join(':')).join('|');
       if (sig !== integ.procsSig) {
         integ.procsSig = sig;
@@ -500,11 +558,21 @@
       resolveRpc(data);
       return;
     }
+    if (data.type === 'gameLaunch') {
+      if (Array.isArray(data.accounts) && data.accounts.length) {
+        state.accounts = data.accounts;
+        state.accountsLoaded = true;
+        pruneAccountSelection();
+      }
+      resolveRpc(data);
+      return;
+    }
     if (data.type === 'accounts') {
       state.accounts = Array.isArray(data.accounts) ? data.accounts : [];
       state.accountsLoaded = true;
       pruneAccountSelection();
       resolveRpc(data);
+      if (state.view === 'home') renderHome();
       if (state.view === 'instances') renderInstances();
       if (state.view === 'accounts') renderAccounts();
       return;
@@ -520,6 +588,7 @@
         if (data.ok) toast('Accounts', 'Launched saved account(s)', 'success');
         else toast('Accounts', data.error || 'Could not launch accounts', 'error');
       }
+      if (state.view === 'home') renderHome();
       if (state.view === 'instances') renderInstances();
       if (state.view === 'accounts') renderAccounts();
       return;
@@ -628,12 +697,8 @@
         syncBridgeData();
         maybeAutoUpdate();
         recordActivity('inject');
-        const selfPlaceId = Number(st && st.self && st.self.placeId) || 0;
-        if (selfPlaceId) {
-          state.lastPlaceId = selfPlaceId;
-          const fresh = !integ.seenPlaces.has(selfPlaceId);
-          integ.seenPlaces.add(selfPlaceId);
-          if (noteRecentGame(selfPlaceId, { touch: fresh }) && state.view === 'home') renderHome();
+        if (selfInfo && selfInfo.placeId) {
+          if (noteRecentFromSelf(selfInfo) && state.view === 'home') renderHome();
         }
       }
       ok = true;
@@ -655,6 +720,8 @@
     state.explorer.tree = null;
     state.explorer.live = false;
     state.explorer.selected = '';
+    state.explorer.selectedPath = '';
+    state.explorer.treeSig = '';
     state.explorer.propsCache.clear();
     state.explorer.propsLoading.clear();
     state.explorer.propsFailed.clear();
@@ -698,10 +765,18 @@
     renderSettingsContent();
   }
 
+  function homeInputFocused() {
+    const ae = document.activeElement;
+    return !!(ae && ae.matches && ae.matches('[data-robversion]'));
+  }
+
   function applyBridgeState(st) {
     if (!st || typeof st !== 'object') return;
     integ.state = st;
-    if (st.self && typeof st.self === 'object') { integ.self = st.self; state.selfInfo = st.self; }
+    if (st.self && typeof st.self === 'object') {
+      integ.self = st.self; state.selfInfo = st.self;
+      noteRecentFromSelf(st.self);
+    }
     if (st.version) state.version = st.version;
     if (st.settings && typeof st.settings === 'object') {
       const s = st.settings;
@@ -718,7 +793,7 @@
     integ.emulatorAttached = !!st.emulatorAttached;
     state.emulatorAttached = !!st.emulatorAttached;
     maybeRerenderSettings();
-    if (state.view === 'home') renderHome();
+    if (state.view === 'home' && !homeInputFocused()) renderHome();
   }
 
   async function refreshBridgeState() {
@@ -733,7 +808,7 @@
     await Promise.allSettled([loadSaveInstance(), loadAutoexec(), loadBlocklist(), loadEmulator(), loadUpdater(), loadMcpInfo()]);
     if (!integ.bridgeOnline) return;
     renderGameConsole();
-    refreshExplorerTree();
+    if (state.view === 'explorer') refreshExplorerTree();
     await Promise.allSettled([refreshInstances(), refreshLogs(), refreshGameConsole()]);
   }
 
@@ -846,11 +921,14 @@
 
   function applyInstances(r) {
     if (!r || !Array.isArray(r.instances)) return;
-    if (r.self && typeof r.self === 'object') { integ.self = r.self; state.selfInfo = r.self; }
+    if (r.self && typeof r.self === 'object') { integ.self = r.self; state.selfInfo = r.self; noteRecentFromSelf(r.self); }
     const instances = r.instances.map((i) => ({
       id: String(i.id || ''), pid: Number(i.pid || 0), port: Number(i.port || 0), createdMs: Number(i.createdMs || 0),
       ordinal: Number(i.ordinal || 0), isSelf: !!i.isSelf, username: i.username || '', placeId: Number(i.placeId || 0), jobId: i.jobId || '',
-    })).filter((i) => i.id);
+    })).filter((i) => i.id).sort((a, b) =>
+      (Number(a.createdMs || 0) - Number(b.createdMs || 0)) ||
+      (Number(a.pid || 0) - Number(b.pid || 0)) ||
+      String(a.id).localeCompare(String(b.id)));
     const liveIds = new Set(instances.map((i) => i.id));
     const prevSeen = integ.seenInstances;
     const selected = new Set();
@@ -983,7 +1061,7 @@
     renderSidebar();
     if (state.view === 'instances') renderInstances();
     if (state.view === 'settings' && SETTINGS_TABS[state.settingsSection] && SETTINGS_TABS[state.settingsSection].id === 'emulator') maybeRerenderSettings();
-    if (state.view === 'home') renderHome();
+    if (state.view === 'home' && !homeInputFocused()) renderHome();
   }
 
   function updateLaunchUI() {
@@ -1236,6 +1314,8 @@
     document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
     $('sidebar').classList.toggle('hidden', view !== 'editor');
     closeMenus();
+    state.robloxVersionMenuOpen = false;
+    state.homeAccountMenuOpen = false;
     updateNavPill();
     if (view === 'home') renderHome();
     if (view === 'editor') {
@@ -1250,7 +1330,12 @@
       if (host && !state.browser.loadedOnce && !state.browser.loading) browserSearch();
       else renderBrowser();
     }
-    if (view === 'explorer') { buildExplorerView(); renderExplorer(); }
+    if (view === 'explorer') {
+      buildExplorerView();
+      renderExplorer();
+      if (host && integ.bridgeOnline && (!state.explorer.live || Date.now() - state.explorer.lastUpdated > 1200))
+        refreshExplorerTree({ auto: true });
+    }
     if (view === 'accounts') {
       renderAccounts();
       if (host) rpc('accounts:list');
@@ -2479,6 +2564,7 @@
           '<pre class="emu-status">' + esc(String(integ.emulator.status)) + '</pre></div>';
       }
     } else if (tab.id === 'updates') {
+      loadRobloxVersionCatalog(false);
       const mu = integ.moduleUpdate || {};
       const checking = !!integ.moduleCheckBusy || state.updateStatus === 'Checking...';
       const installing = !!integ.moduleInstallBusy || state.updateStatus === 'Installing update...';
@@ -2486,6 +2572,7 @@
       const latestV = mu.latestVersion ? 'v' + mu.latestVersion : '';
       const avail = !!mu.available;
       const statusText = state.updateStatus || mu.message || 'Up to date';
+      const modBusy = installing || !!integ.moduleInstallBusy || !!(integ.moduleProgress && integ.moduleProgress.busy);
       html += '<div class="section-label">UPDATES</div>' +
         '<div class="settings-card padded">' +
           '<div class="card-head-row" style="padding:0 0 10px"><div><div class="card-title">Module updater</div>' +
@@ -2494,6 +2581,7 @@
           '<div class="about-row"><span class="k">Installed</span><span class="v">' + esc(curV) + '</span></div>' +
           '<div class="about-row"><span class="k">Latest release</span><span class="v">' + esc(latestV || '-') + '</span></div>' +
           '<div class="about-row"><span class="k">Status</span><span class="v">' + esc(statusText) + '</span></div>' +
+          (modBusy ? '<div class="card-progress-row" data-progress-scope="module"><div class="card-progress-text" data-progress-text>' + esc((integ.moduleProgress && integ.moduleProgress.message) || 'Installing module...') + '</div>' + progressBarHtml((integ.moduleProgress && integ.moduleProgress.percent) || 0) + '</div>' : '') +
           '<div class="row-actions" style="margin-top:12px;gap:8px">' +
             '<button class="chip-btn" data-action="update-check"' + (checking || installing ? ' disabled' : '') + '>' + si('refresh', 'si-12') + ' Check now</button>' +
             (avail ? '<button class="chip-btn primary" data-action="update-install"' + (installing ? ' disabled' : '') + '>' + si('plug', 'si-12') + ' Install ' + esc(latestV) + '</button>' : '') +
@@ -2510,6 +2598,8 @@
           const emuBusy = emuChecking || emuInstalling;
           const emuStatus = eu.message || eu.error || 'Not checked yet';
           const emuBadge = emuInstalling ? 'Installing' : (emuChecking ? 'Checking' : (emuMissing ? 'Not installed' : (emuAvail ? 'Update available' : (eu.ok ? 'Up to date' : 'Unknown'))));
+          const emuProg = integ.emulatorProgress || {};
+          const emuProgressBusy = emuInstalling || !!integ.emulatorInstallBusy || !!emuProg.busy;
           return '<div class="settings-card padded">' +
             '<div class="card-head-row" style="padding:0 0 10px"><div><div class="card-title">Emulator updater</div>' +
             '<div class="card-desc">Downloads the Orion emulator DLL from GitHub releases and deploys it into the selected Roblox version folder.</div></div>' +
@@ -2517,10 +2607,23 @@
             '<div class="about-row"><span class="k">Installed</span><span class="v">' + esc(emuCur || 'unknown') + '</span></div>' +
             '<div class="about-row"><span class="k">Latest release</span><span class="v">' + esc(emuLatest || '-') + '</span></div>' +
             '<div class="about-row"><span class="k">Status</span><span class="v">' + esc(emuStatus) + '</span></div>' +
+            (emuProgressBusy ? '<div class="card-progress-row" data-progress-scope="emulator"><div class="card-progress-text" data-progress-text>' + esc(emuProg.message || 'Installing emulator...') + '</div>' + progressBarHtml(emuProg.percent || 0) + '</div>' : '') +
             '<div class="row-actions" style="margin-top:12px;gap:8px">' +
               '<button class="chip-btn" data-action="emu-update-check"' + (emuBusy ? ' disabled' : '') + '>' + si('refresh', 'si-12') + ' Check now</button>' +
               (emuAvail ? '<button class="chip-btn primary" data-action="emu-update-install"' + (emuInstalling ? ' disabled' : '') + '>' + si('plug', 'si-12') + ' ' + (emuMissing ? 'Install' : 'Update') + (emuLatest ? ' ' + esc(emuLatest) : '') + '</button>' : '') +
             '</div>' +
+          '</div>';
+        })() +
+        (() => {
+          const ri = robloxInstallInfo();
+          return '<div class="settings-card padded">' +
+            '<div class="card-head-row" style="padding:0 0 10px"><div><div class="card-title">Roblox version installer</div>' +
+            '<div class="card-desc">Downloads the selected Roblox Player build from the official CDN (latest from WEAO) straight into %LOCALAPPDATA%\\Roblox\\Versions. Existing workspace, scripts and emu.ini are kept.</div></div>' +
+            '<span class="emu-badge' + (ri.installed && !ri.busy ? ' idle' : ' off') + '">' + (ri.busy ? 'Installing' : (ri.installed ? 'Installed' : 'Not installed')) + '</span></div>' +
+            '<div class="about-row"><span class="k">Installed</span><span class="v">' + esc(ri.label) + '</span></div>' +
+            '<div class="about-row rob-settings-row"><span class="k">Version</span><span class="v rob-settings-picker">' + robloxInstallBlockHtml() + '</span></div>' +
+            (ri.busy ? '<div class="card-progress-row" data-progress-scope="roblox"><div class="card-progress-text" data-progress-text>' + esc(ri.status || 'Installing Roblox...') + '</div>' + progressBarHtml(ri.percent || 0) + '</div>' : '') +
+            (!ri.busy && ri.status ? '<div class="rob-settings-status' + (ri.error ? ' error' : '') + '">' + esc(ri.status) + '</div>' : '') +
           '</div>';
         })() +
         '<div class="settings-card">' +
@@ -3100,11 +3203,32 @@
 
   function ensureExplorerSelection() {
     const exp = state.explorer;
-    if (explorerByKey.has(exp.selected)) return;
-    for (const entry of explorerFlat) {
-      if (entry.path === exp.selected) { exp.selected = entry.key; return; }
+    // Prefer the full path so a shifted sibling index never selects a different
+    // instance after an automatic tree refresh.
+    if (exp.selectedPath) {
+      const byPath = explorerByPath.get(exp.selectedPath);
+      if (byPath) {
+        exp.selected = byPath.key;
+        return;
+      }
+      const parts = exp.selectedPath.split('.');
+      for (let i = parts.length - 1; i >= 1; --i) {
+        const anc = explorerByPath.get(parts.slice(0, i).join('.'));
+        if (anc) {
+          exp.selected = anc.key;
+          exp.selectedPath = anc.path;
+          return;
+        }
+      }
     }
-    exp.selected = explorerFlat[0] ? explorerFlat[0].key : '';
+    const cur = explorerByKey.get(exp.selected);
+    if (cur) {
+      exp.selectedPath = cur.path;
+      return;
+    }
+    const first = explorerFlat[0] || null;
+    exp.selected = first ? first.key : '';
+    exp.selectedPath = first ? first.path : '';
   }
 
   function normalizeRootNode(node) {
@@ -3113,27 +3237,149 @@
     return Object.assign({}, node, { name: 'game', class: 'DataModel' });
   }
 
+  function explorerTreeSignature(root) {
+    if (!root || typeof root !== 'object') return '';
+    const parts = [];
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return;
+      const kids = Array.isArray(n.children) ? n.children : null;
+      parts.push(n.name != null ? n.name : '', n.class != null ? n.class : '', n.child_count == null ? '' : n.child_count, kids ? kids.length : -1);
+      if (kids) for (const c of kids) walk(c);
+    };
+    walk(root);
+    return parts.join('\u0001');
+  }
+
+  // Keeps already-loaded deep subtrees for expanded nodes when the shallow
+  // root tree is refreshed, so expanded branches and scroll position survive.
+  function mergeExplorerLoadedSubtrees(fresh, old, parentPath, expanded) {
+    if (!fresh || typeof fresh !== 'object' || !old || typeof old !== 'object') return;
+    const nodeName = fresh.name != null ? String(fresh.name) : '';
+    const path = parentPath ? parentPath + '.' + nodeName : nodeName;
+    const isExpanded = expanded.has(path) || path === 'game';
+    if (!isExpanded) return;
+    if (Array.isArray(old.children) && old.children.length && (!Array.isArray(fresh.children) || !fresh.children.length)) {
+      const oldCount = old.child_count != null ? Number(old.child_count) : old.children.length;
+      const freshCount = fresh.child_count != null ? Number(fresh.child_count) : 0;
+      if (freshCount === 0 || freshCount === oldCount) {
+        fresh.children = old.children;
+        if (fresh.child_count == null)
+          fresh.child_count = old.child_count != null ? old.child_count : old.children.length;
+        fresh.truncated = !!old.truncated;
+      }
+      return;
+    }
+    if (Array.isArray(fresh.children) && Array.isArray(old.children)) {
+      const oldBySig = new Map();
+      for (const c of old.children) {
+        const sig = String((c && c.name) != null ? c.name : '') + '\u0000' + String((c && c.class) != null ? c.class : '');
+        if (!oldBySig.has(sig)) oldBySig.set(sig, []);
+        oldBySig.get(sig).push(c);
+      }
+      for (const child of fresh.children) {
+        const sig = String((child && child.name) != null ? child.name : '') + '\u0000' + String((child && child.class) != null ? child.class : '');
+        const list = oldBySig.get(sig);
+        if (list && list.length) mergeExplorerLoadedSubtrees(child, list.shift(), path, expanded);
+      }
+    }
+  }
+
+  async function loadMissingExplorerChildren() {
+    // Only for expanded nodes whose children were not present in the refresh
+    // (below the requested depth or their child_count changed).
+    for (let round = 0; round < 2; round++) {
+      if (state.view !== 'explorer' || !integ.bridgeOnline) return;
+      const need = explorerFlat.filter((e) => {
+        if (!state.explorer.expanded.has(e.path) || !(e.childCount > 0)) return false;
+        const tn = explorerTreeNodeByKey.get(e.key);
+        return tn && !Array.isArray(tn.children);
+      }).slice(0, 10);
+      if (!need.length) return;
+      await Promise.allSettled(need.map((e) => ensureChildren(e)));
+    }
+  }
+
   async function refreshExplorerTree(opts) {
+    opts = opts || {};
     if (!host || !integ.bridgeOnline) return false;
     if (state.explorer.loading) return false;
     state.explorer.loading = true;
+    const exp = state.explorer;
     try {
-      const res = await bridgeCall('explorer.tree', { depth: 4, max_children: 80 }, 30000);
+      const res = await bridgeCall('explorer.tree', { depth: 4, max_children: 80 }, opts.auto ? 15000 : 30000);
       if (!res || !res.tree) throw new Error('Explorer returned no tree');
-      state.explorer.tree = normalizeRootNode(res.tree);
-      state.explorer.live = true;
-      state.explorer.lastUpdated = Date.now();
-      state.explorer.deleted.clear();
-      state.explorer.propsCache.clear();
-      state.explorer.propsLoading.clear();
-      state.explorer.propsFailed.clear();
-      state.explorer.childrenLoading.clear();
+      let sourceTree = res.tree;
+      // Older module builds spend the whole node budget inside Workspace and
+      // omit every other DataModel service from a depth>1 root tree. Detect
+      // that partial root and fall back to a shallow depth-1 root request.
+      const rootKids = Array.isArray(sourceTree.children) ? sourceTree.children : [];
+      const partialRoot = rootKids.length > 0 && rootKids.length < 6 && !rootKids.some((c) => c && c.name === 'Players');
+      if (partialRoot) {
+        try {
+          const shallow = await bridgeCall('explorer.tree', { depth: 1, max_children: 80 }, 10000);
+          const shallowKids = shallow && shallow.tree && Array.isArray(shallow.tree.children) ? shallow.tree.children : [];
+          if (shallowKids.length > rootKids.length) sourceTree = shallow.tree;
+        } catch (_) {}
+      }
+      const freshTree = normalizeRootNode(sourceTree);
+      const prevTree = exp.tree;
+      const prevSelectedNode = explorerByKey.get(exp.selected);
+      let ancestorPaths = [];
+      if (prevSelectedNode) {
+        exp.selectedPath = prevSelectedNode.path;
+        let cur = prevSelectedNode;
+        while (cur) {
+          ancestorPaths.push(cur.path);
+          cur = cur.parentIdx >= 0 ? explorerFlat[cur.parentIdx] : null;
+        }
+      } else if (exp.selectedPath) {
+        ancestorPaths = [exp.selectedPath];
+      }
+      const prevPropsNode = prevSelectedNode ? { key: prevSelectedNode.key, name: prevSelectedNode.name, class: prevSelectedNode.class } : null;
+      if (prevTree) mergeExplorerLoadedSubtrees(freshTree, prevTree, '', exp.expanded);
+      const sig = explorerTreeSignature(freshTree);
+      exp.live = true;
+      exp.lastUpdated = Date.now();
+      if (!opts.force && sig === exp.treeSig && exp.tree) {
+        renderExplorerHeader();
+        return true;
+      }
+      const treeEl = $('expTree');
+      const prevScrollTop = treeEl ? treeEl.scrollTop : 0;
+      const prevScrollLeft = treeEl ? treeEl.scrollLeft : 0;
+      const prevPropsList = $('propsList');
+      const prevPropsScroll = prevPropsList ? prevPropsList.scrollTop : 0;
+      exp.tree = freshTree;
+      exp.treeSig = sig;
+      if (!opts.auto) {
+        exp.deleted.clear();
+        exp.propsLoading.clear();
+        exp.propsFailed.clear();
+        exp.childrenLoading.clear();
+      }
       buildExplorerFlat();
+      if (ancestorPaths.length) {
+        const stillThere = ancestorPaths.find((p) => explorerByPath.has(p));
+        exp.selectedPath = stillThere || exp.selectedPath;
+      }
       ensureExplorerSelection();
       if (state.view === 'explorer') {
         renderExplorerHeader();
         renderExplorerTree();
-        renderPropsPane();
+        const selNow = selectedExplorerNode();
+        const activeEl = document.activeElement;
+        const typingProps = !!(activeEl && activeEl.closest && activeEl.closest('#expProps') && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA'));
+        const propsChanged = !opts.auto || !prevPropsNode || !selNow ||
+          prevPropsNode.key !== selNow.key || prevPropsNode.name !== selNow.name || prevPropsNode.class !== selNow.class;
+        if (!exp.editing && !(opts.auto && typingProps) && propsChanged) renderPropsPane();
+        const te = $('expTree');
+        if (te) {
+          te.scrollTop = prevScrollTop;
+          te.scrollLeft = prevScrollLeft;
+        }
+        const pl = $('propsList');
+        if (pl) pl.scrollTop = prevPropsScroll;
+        loadMissingExplorerChildren();
       }
       return true;
     } catch (e) {
@@ -3153,18 +3399,26 @@
     if (state.explorer.childrenLoading.has(node.key)) return;
     state.explorer.childrenLoading.add(node.key);
     try {
-      const res = await bridgeCall('explorer.tree', { path: node.pathArr, depth: 2, max_children: 80 }, 30000);
+      const res = await bridgeCall('explorer.tree', { path: node.pathArr, depth: 1, max_children: 80 }, 30000);
       if (res && res.tree) {
         const fresh = res.tree;
         treeNode.children = Array.isArray(fresh.children) ? fresh.children : [];
         if (fresh.child_count != null) treeNode.child_count = fresh.child_count;
         treeNode.truncated = !!fresh.truncated;
         const prevKeys = new Set([...document.querySelectorAll('#expTree .exp-row')].map((r) => r.dataset.key));
+        const selBefore = explorerByKey.get(state.explorer.selected);
+        if (selBefore) state.explorer.selectedPath = selBefore.path;
+        const treeEl = $('expTree');
+        const prevTop = treeEl ? treeEl.scrollTop : 0;
+        const prevLeft = treeEl ? treeEl.scrollLeft : 0;
         buildExplorerFlat();
+        if (state.explorer.tree) state.explorer.treeSig = explorerTreeSignature(state.explorer.tree);
         ensureExplorerSelection();
         if (state.view === 'explorer') {
           renderExplorerHeader();
           renderExplorerTree();
+          const te = $('expTree');
+          if (te) { te.scrollTop = prevTop; te.scrollLeft = prevLeft; }
           if (!state.explorer.filter.trim()) animateTreeExpand(prevKeys);
         }
       }
@@ -3215,7 +3469,7 @@
     });
     $('expRefreshBtn').addEventListener('click', () => {
       if (integ.bridgeOnline) {
-        refreshExplorerTree({ toast: true }).then((ok) => {
+        refreshExplorerTree({ toast: true, force: true }).then((ok) => {
           if (ok) {
             toast('Explorer', 'Explorer refreshed');
             const node = selectedExplorerNode();
@@ -3270,6 +3524,7 @@
         return;
       }
       state.explorer.selected = key;
+      state.explorer.selectedPath = node.path;
       renderExplorerTree();
       renderPropsPane();
       if (state.explorer.tool && state.explorer.tool !== 'none') syncExplorerTool();
@@ -3288,7 +3543,9 @@
       if (!row) return;
       e.preventDefault();
       const key = row.dataset.key;
+      const node = explorerByKey.get(key);
       state.explorer.selected = key;
+      if (node) state.explorer.selectedPath = node.path;
       renderExplorerTree();
       renderPropsPane();
       showExplorerContextMenu(e.clientX, e.clientY, key);
@@ -3463,6 +3720,7 @@
     if (!entry && /^game\./.test(path)) entry = explorerByPath.get('game.' + path.slice(5));
     if (!entry) return;
     state.explorer.selected = entry.key;
+    state.explorer.selectedPath = entry.path;
     state.explorer.toolSelectedPath = entry.key;
     let cur = entry.parentIdx >= 0 ? explorerFlat[entry.parentIdx] : null;
     while (cur) {
@@ -3557,14 +3815,22 @@
   function animateTreeExpand(prevKeys) {
     const tree = $('expTree');
     if (!tree) return;
+    if (state.explorer.filter.trim()) return;
+    // Compositor-only animation (opacity + transform): animating row height
+    // forces a layout reflow for every row every frame, which made expanding
+    // parts with many children feel stuttery.
+    let animated = 0;
     for (const row of [...tree.querySelectorAll('.exp-row')]) {
       if (prevKeys.has(row.dataset.key)) continue;
       const entry = explorerByKey.get(row.dataset.key);
       const depth = entry ? entry.depth : 0;
+      const delay = Math.min(36, Math.max(0, depth - 1) * 8) + Math.min(24, Math.floor(animated / 12) * 4);
       row.animate(
-        [{ height: '0px', opacity: 0 }, { height: '28px', opacity: 1 }],
-        { duration: 220, delay: Math.min(48, depth * 12), easing: 'cubic-bezier(.2,.75,.25,1)' }
+        [{ opacity: 0, transform: 'translateX(-5px)' }, { opacity: 1, transform: 'translateX(0)' }],
+        { duration: 170, delay, easing: 'cubic-bezier(.2,.75,.25,1)', fill: 'backwards' }
       );
+      animated++;
+      if (animated >= 180) break;
     }
   }
 
@@ -4021,6 +4287,7 @@
       buildExplorerFlat();
       const parent = explorerByKey.get(parentKey) || explorerFlat[0];
       state.explorer.selected = parent ? parent.key : (explorerFlat[0] ? explorerFlat[0].key : '');
+      state.explorer.selectedPath = parent ? parent.path : (explorerFlat[0] ? explorerFlat[0].path : '');
       toast('Explorer', 'Deleted ' + node.name);
       renderExplorer();
     };
@@ -4410,21 +4677,61 @@
   // -----------------------------------------------------------------------
   function clientRows() {
     // Union of host Roblox processes (procs) and bridge module instances.
-    const rows = [];
-    const seenPids = new Set();
+    // Order is frozen per client key while it stays open (first seen, then
+    // launch time), so the Instances list never jumps around during refreshes.
     const procs = Array.isArray(integ.procs) ? integ.procs.filter((p) => p && p.pid) : [];
-    const sortedProcs = procs.slice().sort((a, b) => (Number(a.startTime || 0) - Number(b.startTime || 0)) || (Number(a.pid) - Number(b.pid)));
-    let n = 0;
-    for (const proc of sortedProcs) {
-      n++;
-      seenPids.add(proc.pid);
-      const inst = state.instances.find((i) => i.pid === proc.pid) || null;
-      rows.push({ pid: proc.pid, index: n, proc, inst, injected: !!proc.injected || !!inst, connected: !!inst });
+    const procPids = new Set(procs.map((p) => Number(p.pid)));
+    const instanceByPid = new Map();
+    const extraInstances = [];
+    for (const inst of (state.instances || [])) {
+      if (!inst) continue;
+      const pid = Number(inst.pid || 0);
+      if (pid && procPids.has(pid)) {
+        if (!instanceByPid.has(pid)) instanceByPid.set(pid, inst);
+      } else {
+        extraInstances.push(inst);
+      }
     }
-    for (const inst of state.instances) {
-      if (seenPids.has(inst.pid)) continue;
+    const entries = [];
+    for (const proc of procs) {
+      const pid = Number(proc.pid);
+      entries.push({
+        key: 'p:' + pid, pid,
+        startTime: Number(proc.startTime || 0),
+        tie: pid,
+        proc, inst: instanceByPid.get(pid) || null,
+      });
+    }
+    for (const inst of extraInstances) {
+      const pid = Number(inst.pid || 0);
+      entries.push({
+        key: 'i:' + String(inst.id || pid || ''),
+        pid,
+        startTime: Number(inst.createdMs || 0),
+        tie: String(inst.id || ''),
+        proc: null, inst,
+      });
+    }
+    const liveKeys = new Set(entries.map((e) => e.key));
+    const order = (Array.isArray(integ.clientOrder) ? integ.clientOrder : []).filter((k) => liveKeys.has(k));
+    const known = new Set(order);
+    const fresh = entries.filter((e) => !known.has(e.key)).sort((a, b) =>
+      (a.startTime - b.startTime) ||
+      (typeof a.tie === 'number' && typeof b.tie === 'number' ? a.tie - b.tie : String(a.tie).localeCompare(String(b.tie))));
+    for (const e of fresh) order.push(e.key);
+    integ.clientOrder = order;
+    const byKey = new Map(entries.map((e) => [e.key, e]));
+    const rows = [];
+    let n = 0;
+    for (const key of order) {
+      const e = byKey.get(key);
+      if (!e) continue;
       n++;
-      rows.push({ pid: inst.pid, index: n, proc: null, inst, injected: true, connected: true });
+      rows.push({
+        pid: e.pid, index: n, proc: e.proc, inst: e.inst,
+        injected: e.proc ? (!!e.proc.injected || !!e.inst) : true,
+        connected: !!e.inst,
+      });
     }
     return rows;
   }
@@ -4466,19 +4773,42 @@
     });
   }
 
+  function quickJoinTarget() {
+    const rawPlace = String(state.quickJoin.placeId || '').trim();
+    const jobId = String(state.quickJoin.jobId || '').trim();
+    const placeId = Number(rawPlace);
+    if (!rawPlace || !Number.isFinite(placeId) || placeId <= 0 || Math.floor(placeId) !== placeId)
+      return { placeId: 0, jobId: '' };
+    return { placeId, jobId };
+  }
+
   function launchAccounts(ids) {
     if (!host || state.accountsBusy) return;
     const list = (ids || []).filter(Boolean);
     if (!list.length) { toast('Accounts', 'Select at least one saved account', 'error'); return; }
+    const target = quickJoinTarget();
+    if (String(state.quickJoin.jobId || '').trim() && !target.placeId) {
+      toast('Accounts', 'Enter a Place ID to use a Job ID', 'error');
+      return;
+    }
     state.accountsBusy = true;
     if (state.view === 'instances') renderInstances();
     if (state.view === 'accounts') renderAccounts();
-    toast('Accounts', 'Launching ' + list.length + ' account' + (list.length > 1 ? 's' : '') + '...');
-    rpc('accounts:launch', { ids: list }, 240000).then((res) => {
+    const where = target.placeId ? ('Place ' + target.placeId + (target.jobId ? ' server' : '')) : 'Roblox home';
+    toast('Accounts', 'Launching ' + list.length + ' account' + (list.length > 1 ? 's' : '') + ' \u2192 ' + where + '...');
+    const payload = { ids: list };
+    if (target.placeId) {
+      payload.placeId = target.placeId;
+      payload.jobId = target.jobId;
+    }
+    rpc('accounts:launch', payload, 240000).then((res) => {
       state.accountsBusy = false;
       if (res && res.ok) {
         const n = Array.isArray(res.launched) ? res.launched.length : list.length;
-        toast('Accounts', 'Launched ' + n + ' account' + (n > 1 ? 's' : ''), 'success');
+        const failed = Array.isArray(res.failed) ? res.failed : [];
+        toast('Accounts', 'Launched ' + n + ' account' + (n > 1 ? 's' : '') + (failed.length ? ' (' + failed.length + ' failed)' : ''),
+          failed.length ? 'error' : 'success');
+        if (failed.length) addLog('WARN', 'Accounts', failed.join(' | '));
       } else {
         toast('Accounts', (res && res.error) || 'Could not launch accounts', 'error');
       }
@@ -4554,23 +4884,31 @@
   }
 
   // Records a Roblox place in the recently played history. `touch` moves the
-  // entry to the top (only the first time a place is seen in this session).
+  // entry to the top (only the first time a place is seen in this session) and
+  // `jobId` remembers the server so the card can rejoin that exact instance.
   function noteRecentGame(placeId, opts) {
     const pid = Number(placeId) || 0;
     if (!pid) return false;
     if (!Array.isArray(state.recentGames)) state.recentGames = [];
     const touch = !!(opts && opts.touch);
+    const jobId = opts && opts.jobId ? String(opts.jobId) : '';
     const now = Date.now();
     let entry = state.recentGames.find((g) => g && Number(g.placeId) === pid);
     let changed = false;
     if (!entry) {
-      entry = { placeId: pid, name: '', creator: '', icon: '', at: now };
+      entry = { placeId: pid, name: '', creator: '', icon: '', jobId: jobId, at: now };
       state.recentGames.unshift(entry);
       changed = true;
-    } else if (touch && Math.abs(now - Number(entry.at || 0)) > 60000) {
-      entry.at = now;
-      state.recentGames.sort((a, b) => Number(b.at || 0) - Number(a.at || 0));
-      changed = true;
+    } else {
+      if (jobId && String(entry.jobId || '') !== jobId) {
+        entry.jobId = jobId;
+        changed = true;
+      }
+      if (touch && Math.abs(now - Number(entry.at || 0)) > 60000) {
+        entry.at = now;
+        state.recentGames.sort((a, b) => Number(b.at || 0) - Number(a.at || 0));
+        changed = true;
+      }
     }
     if (state.recentGames.length > 8) {
       state.recentGames.length = 8;
@@ -4579,6 +4917,62 @@
     if (!entry.name || !entry.icon) fetchGameInfo(pid);
     if (changed) persistSoon();
     return changed;
+  }
+
+  // Feeds placeId + server JobId from the module bridge self session.
+  function noteRecentFromSelf(selfInfo) {
+    const pid = selfInfo ? Number(selfInfo.placeId) || 0 : 0;
+    if (!pid) return false;
+    const fresh = !integ.seenPlaces.has(pid);
+    if (fresh) integ.seenPlaces.add(pid);
+    state.lastPlaceId = pid;
+    const jobId = selfInfo && selfInfo.jobId ? String(selfInfo.jobId) : '';
+    return noteRecentGame(pid, { touch: fresh, jobId });
+  }
+
+  // Account used by the Recently played rejoin buttons. null -> auto (first
+  // saved account, or the current Roblox session when none are saved); '' ->
+  // explicitly the current Roblox session; otherwise a saved account id.
+  function homeRejoinAccount() {
+    const accounts = Array.isArray(state.accounts) ? state.accounts : [];
+    const picked = state.rejoinAccountId;
+    if (typeof picked === 'string' && picked === '') return { id: '', account: null };
+    if (typeof picked === 'string' && picked) {
+      const found = accounts.find((a) => String(a.id || '') === picked);
+      if (found) return { id: picked, account: found };
+    }
+    if (accounts.length) return { id: String(accounts[0].id || ''), account: accounts[0] };
+    return { id: '', account: null };
+  }
+
+  function rejoinRecentGame(entry) {
+    if (!host) { toast('Recently played', 'Host is not connected', 'error'); return; }
+    if (!entry || state.rejoinBusyPlaceId) return;
+    const pid = Number(entry.placeId) || 0;
+    if (!pid) return;
+    const jobId = entry.jobId ? String(entry.jobId) : '';
+    const choice = homeRejoinAccount();
+    state.rejoinBusyPlaceId = pid;
+    state.homeAccountMenuOpen = false;
+    if (state.view === 'home') renderHome();
+    const label = entry.name || ('Place ' + pid);
+    toast('Recently played', (jobId ? 'Rejoining ' : 'Launching ') + label + '...');
+    rpc('emulator:launch-game', { placeId: pid, jobId, accountId: choice.id }, 60000).then((res) => {
+      state.rejoinBusyPlaceId = 0;
+      if (res && res.ok) {
+        noteRecentGame(pid, { touch: true, jobId });
+        const who = res.launchedAs ? ' as ' + res.launchedAs : '';
+        toast('Recently played', (jobId ? 'Rejoining ' : 'Launching ') + label + who, 'success');
+        setTimeout(() => { if (host) post({ type: 'procs', id: 0 }); }, 1200);
+      } else {
+        toast('Recently played', (res && res.error) || 'Could not launch Roblox', 'error');
+      }
+      if (state.view === 'home') renderHome();
+    }).catch((e) => {
+      state.rejoinBusyPlaceId = 0;
+      toast('Recently played', (e && e.message) || 'Could not launch Roblox', 'error');
+      if (state.view === 'home') renderHome();
+    });
   }
 
   function fetchGameInfo(placeId) {
@@ -4779,8 +5173,38 @@
     maybeRerenderSettings();
   }
 
+  function updateSetupProgressDom(stateKey, percent, message) {
+    const task = document.querySelector('#setupModal [data-setup-task="' + stateKey + '"]');
+    if (!task) return;
+    const p = Math.max(0, Math.min(100, Number(percent) || 0));
+    const fill = task.querySelector('[data-setup-fill], .smooth-progress-fill');
+    if (fill) fill.style.width = p + '%';
+    const bar = task.querySelector('.smooth-progress');
+    if (bar) bar.setAttribute('aria-valuenow', String(Math.round(p)));
+    const sub = task.querySelector('[data-setup-sub]');
+    if (sub && message) sub.textContent = message;
+  }
+
   function handleModuleUpdateEvent(data) {
     if (!data || typeof data !== 'object') return;
+    if (data.action === 'progress') {
+      const msg = data.message || data.stage || 'Installing module...';
+      integ.moduleProgress = { busy: true, percent: Number(data.percent) || 0, message: msg };
+      setScopedProgress('module', integ.moduleProgress.percent, msg);
+      if (state.setup.open && state.setup.modState === 'busy') {
+        state.setup.modProgress = integ.moduleProgress.percent;
+        state.setup.modMsg = msg;
+        updateSetupProgressDom('modState', integ.moduleProgress.percent, msg);
+      }
+      return;
+    }
+    if (data.action === 'install') {
+      integ.moduleProgress = {
+        busy: false, percent: 100,
+        message: data.message || (data.ok ? 'Module installed' : (data.error || 'Update failed')),
+      };
+      if (state.setup.open && state.setup.modState === 'busy') state.setup.modProgress = 100;
+    }
     integ.moduleUpdate = Object.assign({}, integ.moduleUpdate || {}, data);
     if (data.action === 'check') {
       if (data.ok) state.updateStatus = data.message || (data.available ? ('Update v' + data.latestVersion + ' available') : 'Up to date');
@@ -4828,11 +5252,13 @@
     if (!host) return false;
     if (integ.moduleInstallBusy) return true;
     integ.moduleInstallBusy = true;
+    integ.moduleProgress = { busy: true, percent: 0, message: 'Preparing module download...' };
     state.updateStatus = 'Installing update...';
     refreshUpdateViews();
     if (!auto) toast('Updater', 'Installing latest module...');
     rpc('module:update-install', {}, 120000).then((res) => {
       integ.moduleInstallBusy = false;
+      integ.moduleProgress = Object.assign({}, integ.moduleProgress || {}, { busy: false, percent: 100 });
       if (res && res.ok) {
         integ.moduleUpdate = res;
         state.updateStatus = res.message || 'Update installed (restart Roblox)';
@@ -4845,6 +5271,7 @@
       refreshUpdateViews();
     }).catch((e) => {
       integ.moduleInstallBusy = false;
+      integ.moduleProgress = Object.assign({}, integ.moduleProgress || {}, { busy: false, percent: 0 });
       state.updateStatus = (e && e.message) || 'Update failed';
       toast('Updater', state.updateStatus, 'error');
       refreshUpdateViews();
@@ -4854,6 +5281,24 @@
 
   function handleEmulatorUpdateEvent(data) {
     if (!data || typeof data !== 'object') return;
+    if (data.action === 'progress') {
+      const msg = data.message || data.stage || 'Installing emulator...';
+      integ.emulatorProgress = { busy: true, percent: Number(data.percent) || 0, message: msg };
+      setScopedProgress('emulator', integ.emulatorProgress.percent, msg);
+      if (state.setup.open && state.setup.emuState === 'busy') {
+        state.setup.emuProgress = integ.emulatorProgress.percent;
+        state.setup.emuMsg = msg;
+        updateSetupProgressDom('emuState', integ.emulatorProgress.percent, msg);
+      }
+      return;
+    }
+    if (data.action === 'install') {
+      integ.emulatorProgress = {
+        busy: false, percent: 100,
+        message: data.message || (data.ok ? 'Emulator installed' : (data.error || 'Emulator update failed')),
+      };
+      if (state.setup.open && state.setup.emuState === 'busy') state.setup.emuProgress = 100;
+    }
     integ.emulatorUpdate = Object.assign({}, integ.emulatorUpdate || {}, data);
     refreshUpdateViews();
   }
@@ -4882,10 +5327,12 @@
     if (!host) return false;
     if (integ.emulatorInstallBusy) return true;
     integ.emulatorInstallBusy = true;
+    integ.emulatorProgress = { busy: true, percent: 0, message: 'Preparing emulator download...' };
     toast('Emulator', 'Installing latest emulator...');
     refreshUpdateViews();
     rpc('emulator:update-install', {}, 180000).then((res) => {
       integ.emulatorInstallBusy = false;
+      integ.emulatorProgress = Object.assign({}, integ.emulatorProgress || {}, { busy: false, percent: 100 });
       if (res && res.ok) {
         integ.emulatorUpdate = Object.assign({}, integ.emulatorUpdate || {}, res);
         toast('Emulator', res.message || 'Emulator updated', 'success');
@@ -4898,6 +5345,7 @@
       refreshUpdateViews();
     }).catch((e) => {
       integ.emulatorInstallBusy = false;
+      integ.emulatorProgress = Object.assign({}, integ.emulatorProgress || {}, { busy: false, percent: 0 });
       const msg = (e && e.message) || 'Emulator update failed';
       integ.emulatorUpdate = Object.assign({}, integ.emulatorUpdate || {}, { ok: false, error: msg });
       toast('Emulator', msg, 'error');
@@ -4985,6 +5433,8 @@
       state.setup.modState = 'idle';
       state.setup.emuMsg = '';
       state.setup.modMsg = '';
+      state.setup.emuProgress = 0;
+      state.setup.modProgress = 0;
       state.setup.busy = false;
     }
     renderSetupModal();
@@ -5053,10 +5503,12 @@
   function setupTaskHtml(label, stateKey, msg) {
     const st = state.setup;
     const s = st[stateKey];
+    const pct = stateKey === 'emuState' ? (Number(st.emuProgress) || 0) : (Number(st.modProgress) || 0);
     const icon = s === 'ok' ? sol('check-circle', 'sol-16') : (s === 'busy' ? sol('refresh', 'sol-14 setup-spin') : (s === 'error' ? sol('close-circle', 'sol-16') : '\u2022'));
     const sub = msg || (s === 'busy' ? 'Installing...' : (s === 'ok' ? 'Done' : (s === 'error' ? 'Failed' : 'Waiting')));
-    return '<div class="setup-task ' + s + '"><span class="setup-task-icon">' + icon + '</span><div class="setup-task-info">' +
-      '<div class="setup-task-title">' + esc(label) + '</div><div class="setup-task-sub">' + esc(sub) + '</div></div></div>';
+    return '<div class="setup-task ' + s + '" data-setup-task="' + stateKey + '"><span class="setup-task-icon">' + icon + '</span><div class="setup-task-info">' +
+      '<div class="setup-task-title">' + esc(label) + '</div><div class="setup-task-sub" data-setup-sub>' + esc(sub) + '</div>' +
+      (s === 'busy' ? progressBarHtml(pct, 'setup-progress') : '') + '</div></div>';
   }
 
   function setupHeadHtml(iconHtml, title, sub) {
@@ -5129,24 +5581,32 @@
     st.step = 'install';
     st.error = '';
     st.emuState = 'busy';
-    st.emuMsg = 'Installing emulator DLL...';
+    st.emuMsg = 'Preparing emulator download...';
+    st.emuProgress = 0;
+    st.modProgress = 0;
     st.modState = 'idle';
     st.modMsg = '';
+    integ.emulatorProgress = { busy: true, percent: 0, message: st.emuMsg };
     renderSetupModal();
     const finish = () => {
       st.busy = false;
+      integ.emulatorProgress.busy = false;
+      integ.moduleProgress.busy = false;
       st.step = (st.emuState === 'ok' && st.modState === 'ok') ? 'done' : 'install';
       renderSetupModal();
       refreshUpdateViews();
     };
     rpc('emulator:install', { folder: st.selected }, 180000).then((res) => {
+      integ.emulatorProgress = Object.assign({}, integ.emulatorProgress || {}, { busy: false, percent: 100 });
       const ok = !!(res && res.ok && res.installed && !res.blocked);
       st.emuState = ok ? 'ok' : 'error';
       st.emuMsg = ok ? ('Installed into ' + (res.folderName || 'Roblox')) : ((res && (res.error || res.message)) || 'Emulator install failed');
       if (!ok) { st.error = st.emuMsg; finish(); return; }
       st.modState = 'busy';
       st.modMsg = 'Checking latest release...';
+      st.modProgress = 0;
       renderSetupModal();
+      integ.moduleProgress = { busy: true, percent: 0, message: 'Checking module release...' };
       rpc('module:update-check', {}, 30000).then((chk) => {
         if (!chk || !chk.ok) {
           st.modState = 'error';
@@ -5160,12 +5620,15 @@
           st.modState = 'ok';
           st.modMsg = chk.message || ('Up to date (v' + (chk.currentVersion || '') + ')');
           state.updateStatus = st.modMsg;
+          integ.moduleProgress = { busy: false, percent: 100, message: st.modMsg };
           finish();
           return;
         }
-        st.modMsg = 'Downloading v' + (chk.latestVersion || '') + '...';
+        st.modMsg = 'Preparing module download...';
+        integ.moduleProgress = { busy: true, percent: 0, message: st.modMsg };
         renderSetupModal();
         rpc('module:update-install', {}, 180000).then((ins) => {
+          integ.moduleProgress = Object.assign({}, integ.moduleProgress || {}, { busy: false, percent: 100 });
           const mok = !!(ins && ins.ok);
           st.modState = mok ? 'ok' : 'error';
           st.modMsg = mok ? (ins.message || ('Installed v' + (ins.latestVersion || ''))) : ((ins && (ins.error || ins.message)) || 'Module install failed');
@@ -5178,18 +5641,21 @@
           }
           finish();
         }).catch((e) => {
+          integ.moduleProgress.busy = false;
           st.modState = 'error';
           st.modMsg = (e && e.message) || 'Module install failed';
           st.error = st.modMsg;
           finish();
         });
       }).catch((e) => {
+        integ.moduleProgress.busy = false;
         st.modState = 'error';
         st.modMsg = (e && e.message) || 'Update check failed';
         st.error = st.modMsg;
         finish();
       });
     }).catch((e) => {
+      integ.emulatorProgress.busy = false;
       st.emuState = 'error';
       st.emuMsg = (e && e.message) || 'Emulator install failed';
       st.error = st.emuMsg;
@@ -5256,15 +5722,288 @@
     }).catch((e) => toast('Emulator', (e && e.message) || 'Could not launch Roblox', 'error'));
   }
 
+  function homeRobloxReinstall(version) {
+    if (!host) { toast('Roblox', 'Host is not connected', 'error'); return; }
+    if (state.robloxInstall && state.robloxInstall.busy) return;
+    const requested = String(version == null ? '' : version).trim();
+    state.robloxInstall = {
+      busy: true, stage: 'check',
+      message: requested ? 'Resolving Roblox version ' + requested + '...' : 'Checking the latest Roblox version (WEAO)...',
+      percent: 0, error: '', warning: '', version: '',
+    };
+    refreshCurrentViewForRobloxUI();
+    rpc('roblox:reinstall', requested ? { version: requested } : {}, 900000).then((res) => {
+      if (res && res.type === 'robloxReinstall') return;
+      if (state.robloxInstall && state.robloxInstall.busy) {
+        state.robloxInstall = {
+          busy: false, stage: '', percent: 0, message: '', warning: '', version: '',
+          error: (res && res.error) || 'Roblox install timed out',
+        };
+        toast('Roblox', state.robloxInstall.error, 'error');
+        refreshCurrentViewForRobloxUI();
+      }
+    });
+  }
+
+  function refreshCurrentViewForRobloxUI() {
+    if (state.view === 'home') renderHome();
+    else if (state.view === 'settings') {
+      if (SETTINGS_TABS[state.settingsSection] && SETTINGS_TABS[state.settingsSection].id === 'updates')
+        renderSettingsContent();
+    }
+  }
+
+  function loadRobloxVersionCatalog(force) {
+    if (!host) return;
+    const st = state.robloxVersions || (state.robloxVersions = { loading: false, loaded: false, at: 0, entries: [], error: '' });
+    if (st.loading) return;
+    if (!force && st.loaded && Date.now() - (st.at || 0) < 2 * 60 * 1000) return;
+    st.loading = true;
+    rpc('roblox:versions', {}, 25000).then((res) => {
+      st.loading = false;
+      st.at = Date.now();
+      if (res && res.ok && Array.isArray(res.entries)) {
+        st.entries = res.entries.map((e) => ({
+          folder: String((e && e.folder) || ''),
+          version: String((e && e.version) || ''),
+          date: String((e && e.date) || ''),
+          tag: String((e && e.tag) || ''),
+          source: String((e && e.source) || ''),
+          installed: !!(e && e.installed),
+          active: !!(e && e.active),
+        })).filter((e) => e.folder);
+        st.loaded = true;
+        st.error = '';
+      } else {
+        st.error = (res && res.error) || 'Could not load Roblox versions';
+      }
+      if (state.view === 'home' && !homeInputFocused()) renderHome();
+      else if (state.view === 'settings') maybeRerenderSettings();
+    });
+  }
+
+  function progressBarHtml(percent, extraClass) {
+    const p = Math.max(0, Math.min(100, Number(percent) || 0));
+    return '<div class="smooth-progress' + (extraClass ? ' ' + extraClass : '') + '" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(p) + '">' +
+      '<div class="smooth-progress-fill" data-progress-fill style="width:' + p + '%"></div></div>';
+  }
+
+  // Updates every visible progress bar for a scope directly in place so the
+  // CSS width transition animates smoothly instead of being reset by a full
+  // card re-render on every progress event.
+  function setScopedProgress(scope, percent, message) {
+    const p = Math.max(0, Math.min(100, Number(percent) || 0));
+    document.querySelectorAll('[data-progress-scope="' + scope + '"]').forEach((root) => {
+      const fill = root.querySelector('[data-progress-fill], .smooth-progress-fill');
+      if (fill) fill.style.width = p + '%';
+      const bar = root.querySelector('.smooth-progress');
+      if (bar) bar.setAttribute('aria-valuenow', String(Math.round(p)));
+      const text = root.querySelector('[data-progress-text]');
+      if (text && message) text.textContent = message;
+    });
+  }
+
+  function robloxInstallInfo() {
+    const emuCfg = integ.emulatorInstall || state.emulatorConfig || null;
+    const rob = state.robloxInstall || {};
+    const busy = !!rob.busy;
+    const version = (emuCfg && emuCfg.robloxVersion) || (state.emulatorConfig && state.emulatorConfig.robloxVersion) || '';
+    const folder = (emuCfg && emuCfg.folderName) || (state.emulatorConfig && state.emulatorConfig.folderName) || '';
+    const parts = [];
+    if (version) parts.push('v' + version);
+    if (folder) parts.push(folder);
+    const installed = parts.length > 0;
+    const label = installed ? parts.join(' \u00b7 ') : (host ? 'Not installed' : 'Demo mode');
+    const percent = Number(rob.percent) || 0;
+    const status = busy
+      ? (rob.message || 'Installing Roblox...')
+      : (rob.error || rob.warning || '');
+    return { busy, version, folder, installed, label, status, percent, error: !busy && !!rob.error };
+  }
+
+  function robloxInstallBlockHtml() {
+    const info = robloxInstallInfo();
+    const busy = info.busy;
+    const catalog = state.robloxVersions || { entries: [] };
+    const entries = Array.isArray(catalog.entries) ? catalog.entries : [];
+    const selVal = String(state.robloxSelectedVersion || '');
+    const selEntry = selVal ? entries.find((e) => e.folder === selVal) : null;
+    const latestEntry = entries.find((e) => e.tag === 'Latest') || null;
+    const customOpen = !!state.robloxCustomVersionOpen;
+    let buttonLabel = '';
+    if (customOpen)
+      buttonLabel = state.robloxCustomVersion ? String(state.robloxCustomVersion) : 'Custom version...';
+    else if (selVal)
+      buttonLabel = selEntry
+        ? ((selEntry.version ? 'v' + selEntry.version + '  \u00b7  ' : '') + selEntry.folder)
+        : selVal;
+    else
+      buttonLabel = latestEntry
+        ? ('Latest  \u00b7  ' + (latestEntry.version ? 'v' + latestEntry.version : latestEntry.folder))
+        : 'Latest from WEAO';
+
+    let menuHtml = '';
+    if (state.robloxVersionMenuOpen) {
+      let items = '<button class="rob-version-item' + (!customOpen && !selVal ? ' active' : '') + '" data-robpick="" data-robpick-custom="0">' +
+        '<span class="rob-version-item-main"><span class="rob-version-item-icon">' + sol('download', 'sol-14') + '</span><span class="rob-version-item-info"><span class="rob-version-item-title">Latest from WEAO</span><span class="rob-version-item-sub">' +
+        esc(latestEntry && latestEntry.version ? 'v' + latestEntry.version + ' \u00b7 ' + latestEntry.folder : 'Automatically picks the newest Windows build') +
+        '</span></span></span>' + (!customOpen && !selVal ? '<span class="rob-version-item-check">' + sol('check-circle', 'sol-14') + '</span>' : '') + '</button>';
+      for (const e of entries) {
+        const active = !customOpen && selVal === e.folder;
+        const tags = [];
+        if (e.tag === 'Latest') tags.push('<span class="rob-version-tag latest">Latest</span>');
+        if (e.installed) tags.push('<span class="rob-version-tag installed">Installed</span>');
+        if (e.active) tags.push('<span class="rob-version-tag active-tag">Active</span>');
+        if (e.tag === 'Future' || e.tag === 'Past') tags.push('<span class="rob-version-tag">' + esc(e.tag) + '</span>');
+        items += '<button class="rob-version-item' + (active ? ' active' : '') + '" data-robpick="' + esc(e.folder) + '" data-robpick-custom="0">' +
+          '<span class="rob-version-item-main"><span class="rob-version-item-info"><span class="rob-version-item-title">' +
+          esc(e.version ? 'v' + e.version : e.folder) + '</span><span class="rob-version-item-sub">' + esc(e.folder) + '</span></span></span>' +
+          '<span class="rob-version-item-side">' + tags.join('') + (active ? '<span class="rob-version-item-check">' + sol('check-circle', 'sol-14') + '</span>' : '') + '</span></button>';
+      }
+      if (!entries.length)
+        items += '<div class="rob-version-empty">' + (catalog.loading ? 'Loading versions...' : esc(catalog.error || 'No Roblox versions found')) + '</div>';
+      items += '<div class="rob-version-sep"></div>' +
+        '<button class="rob-version-item' + (customOpen ? ' active' : '') + '" data-robpick="__custom__" data-robpick-custom="1">' +
+          '<span class="rob-version-item-main"><span class="rob-version-item-icon">' + si('code', 'si-12') + '</span><span class="rob-version-item-info"><span class="rob-version-item-title">Custom version hash...</span><span class="rob-version-item-sub">Enter a version-... hash manually</span></span></span>' +
+        '</button>';
+      menuHtml = '<div class="rob-version-menu">' + items + '</div>';
+    }
+    let html = '<div class="rob-install-block">' +
+      '<div class="rob-version-picker' + (state.robloxVersionMenuOpen ? ' open' : '') + '">' +
+        '<button class="rob-version-select" data-robpick-toggle="1"' + (busy ? ' disabled' : '') + ' title="Select Roblox version">' +
+          '<span class="rob-version-select-text">' + esc(buttonLabel) + '</span><span class="rob-version-caret">\u25be</span>' +
+        '</button>' + menuHtml +
+      '</div>' +
+      '<button class="home-mini-btn primary rob-install-btn" data-robinstall="1"' + (busy ? ' disabled' : '') + ' title="Download and install the selected Roblox version into Roblox\\Versions">' +
+        (busy ? sol('refresh', 'sol-14 setup-spin') : sol('download', 'sol-14')) + '<span>' + (busy ? 'Installing...' : 'Install') + '</span>' +
+      '</button>' +
+    '</div>';
+    if (customOpen) {
+      html += '<div class="rob-custom-row"><input class="input rob-version-custom" data-robversion value="' + esc(state.robloxCustomVersion || '') +
+        '" placeholder="version-xxxxxxxxxxxxxxxx" spellcheck="false" autocomplete="off"' + (busy ? ' disabled' : '') + '></div>';
+    }
+    return html;
+  }
+
+  function initRobloxInstallDelegation() {
+    document.addEventListener('click', (e) => {
+      const toggle = e.target.closest && e.target.closest('[data-robpick-toggle]');
+      if (toggle) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (state.robloxInstall && state.robloxInstall.busy) return;
+        state.robloxVersionMenuOpen = !state.robloxVersionMenuOpen;
+        loadRobloxVersionCatalog(false);
+        refreshCurrentViewForRobloxUI();
+        return;
+      }
+      const pick = e.target.closest && e.target.closest('[data-robpick]');
+      if (pick) {
+        e.preventDefault();
+        e.stopPropagation();
+        const val = pick.getAttribute('data-robpick') || '';
+        if (pick.getAttribute('data-robpick-custom') === '1' || val === '__custom__') {
+          state.robloxCustomVersionOpen = true;
+          state.robloxVersionMenuOpen = false;
+          refreshCurrentViewForRobloxUI();
+          setTimeout(() => { const inp = document.querySelector('[data-robversion]'); if (inp) inp.focus(); }, 0);
+        } else {
+          state.robloxSelectedVersion = val;
+          state.robloxCustomVersionOpen = false;
+          state.robloxVersionMenuOpen = false;
+          refreshCurrentViewForRobloxUI();
+        }
+        return;
+      }
+      const install = e.target.closest && e.target.closest('[data-robinstall]');
+      if (install) {
+        e.preventDefault();
+        e.stopPropagation();
+        const requested = state.robloxCustomVersionOpen
+          ? String(state.robloxCustomVersion || '').trim()
+          : String(state.robloxSelectedVersion || '');
+        state.robloxVersionMenuOpen = false;
+        homeRobloxReinstall(requested);
+        return;
+      }
+      if (state.robloxVersionMenuOpen && e.target.closest && !e.target.closest('.rob-install-block')) {
+        state.robloxVersionMenuOpen = false;
+        refreshCurrentViewForRobloxUI();
+      }
+    });
+    document.addEventListener('input', (e) => {
+      const el = e.target.closest && e.target.closest('[data-robversion]');
+      if (el) {
+        state.robloxCustomVersion = el.value;
+        state.robloxCustomVersionOpen = true;
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.robloxVersionMenuOpen) {
+        state.robloxVersionMenuOpen = false;
+        refreshCurrentViewForRobloxUI();
+        return;
+      }
+      if (e.key !== 'Enter') return;
+      const el = e.target.closest && e.target.closest('[data-robversion]');
+      if (!el) return;
+      e.preventDefault();
+      homeRobloxReinstall(String(state.robloxCustomVersion || '').trim());
+    });
+  }
+
   function renderHome() {
     const root = $('view-home');
     if (!root) return;
     const ver = state.version || '1.6.1';
-    const acc = (Array.isArray(state.accounts) && state.accounts[0]) || null;
+    const rejoinChoice = homeRejoinAccount();
+    const acc = rejoinChoice.account || (Array.isArray(state.accounts) && state.accounts[0]) || null;
     const accName = acc ? (acc.displayName || acc.username || 'Account') : 'Guest';
     const memberSince = homeMonthYear(acc && acc.savedAt ? acc.savedAt : Date.now());
     const activeTab = currentTab() || state.tabs[0] || { name: 'Untitled tab' };
     const bridgeOnline = !!integ.bridgeOnline;
+
+    // Rejoin account picker (saved accounts + current Roblox session)
+    const accounts = Array.isArray(state.accounts) ? state.accounts : [];
+    const choiceName = rejoinChoice.account
+      ? (rejoinChoice.account.displayName || rejoinChoice.account.username || 'Account')
+      : 'Current session';
+    let accountPickerHtml = '';
+    if (accounts.length) {
+      let optionsHtml = '';
+      for (const a of accounts) {
+        const aid = String(a.id || '');
+        const an = a.displayName || a.username || 'Account';
+        const active = !!rejoinChoice.account && String(rejoinChoice.account.id || '') === aid;
+        const initial = String(an).trim().charAt(0).toUpperCase() || 'A';
+        optionsHtml += '<button class="home-recent-menu-item' + (active ? ' active' : '') + '" data-haction="pick-account" data-account="' + esc(aid) + '">' +
+          (a.avatarUrl ? '<img class="home-recent-account-avatar" src="' + esc(a.avatarUrl) + '" alt="" draggable="false">' : '<span class="home-recent-account-avatar fallback">' + esc(initial) + '</span>') +
+          '<span class="home-recent-menu-info"><span class="home-recent-menu-name">' + esc(an) + '</span>' +
+          (a.username && String(a.username).toLowerCase() !== String(an).toLowerCase() ? '<span class="home-recent-menu-user">@' + esc(a.username) + '</span>' : '') +
+          '</span>' + (active ? '<span class="home-recent-menu-check">' + sol('check-circle', 'sol-14') + '</span>' : '') +
+        '</button>';
+      }
+      optionsHtml += '<div class="home-recent-menu-sep"></div>' +
+        '<button class="home-recent-menu-item' + (!rejoinChoice.account ? ' active' : '') + '" data-haction="pick-account" data-account="">' +
+          '<span class="home-recent-account-avatar fallback">' + si('globe', 'si-12') + '</span>' +
+          '<span class="home-recent-menu-info"><span class="home-recent-menu-name">Current Roblox session</span><span class="home-recent-menu-user">Use the account logged into Roblox</span></span>' +
+          (!rejoinChoice.account ? '<span class="home-recent-menu-check">' + sol('check-circle', 'sol-14') + '</span>' : '') +
+        '</button>';
+      accountPickerHtml = '<div class="home-recent-account-wrap">' +
+        '<button class="home-recent-account" data-haction="account-menu" title="Account used when rejoining">' +
+          (rejoinChoice.account && rejoinChoice.account.avatarUrl
+            ? '<img class="home-recent-account-avatar" src="' + esc(rejoinChoice.account.avatarUrl) + '" alt="" draggable="false">'
+            : '<span class="home-recent-account-avatar fallback">' + (rejoinChoice.account ? esc(String(choiceName).trim().charAt(0).toUpperCase() || 'A') : si('globe', 'si-12')) + '</span>') +
+          '<span class="home-recent-account-name">' + esc(choiceName) + '</span>' +
+          '<span class="home-recent-account-caret">\u25be</span>' +
+        '</button>' +
+        (state.homeAccountMenuOpen ? '<div class="home-recent-menu"><div class="home-recent-menu-label">REJOIN AS</div>' + optionsHtml + '</div>' : '') +
+      '</div>';
+    } else {
+      accountPickerHtml = '<span class="home-recent-account static" title="Uses the account currently logged into Roblox">' +
+        '<span class="home-recent-account-avatar fallback">' + si('globe', 'si-12') + '</span>' +
+        '<span class="home-recent-account-name">Current session</span></span>';
+    }
 
     // Recently played games (place ids seen from running clients / bridge state)
     if (state.lastPlaceId) noteRecentGame(state.lastPlaceId, { touch: false });
@@ -5276,21 +6015,38 @@
       const playing = (integ.procs || []).some((p) => p && Number(p.placeId) === pid);
       const title = g.name || ('Place ' + pid);
       const icon = g.icon || '';
+      const jobId = g.jobId ? String(g.jobId) : '';
+      const hasServer = !!jobId;
+      const busy = Number(state.rejoinBusyPlaceId) === pid;
       const thumbInner = icon
         ? '<img class="home-game-img" src="' + esc(icon) + '" alt="" draggable="false">'
-        : '<span class="home-game-glyph">' + sol('play', 'sol-24') + '</span>';
-      const meta = (g.creator ? g.creator + ' \u00b7 ' : '') + (g.at ? homeAgo(g.at) : '');
-      recentHtml += '<button class="home-game-card" data-haction="open-game" data-place-id="' + pid + '" title="Open ' + esc(title) + ' on Roblox">' +
+        : '<span class="home-game-glyph">' + si('play', 'home-game-glyph-ic') + '</span>';
+      const metaParts = [];
+      if (g.creator) metaParts.push(g.creator);
+      if (g.at) metaParts.push(homeAgo(g.at));
+      const meta = metaParts.join(' \u00b7 ');
+      recentHtml += '<div class="home-game-card' + (busy ? ' is-busy' : '') + '" role="button" tabindex="0" data-haction="rejoin-game" data-place-id="' + pid + '" title="' + esc((hasServer ? 'Rejoin saved server' : 'Play again') + ' \u2014 ' + title) + '">' +
         '<div class="home-game-thumb home-thumb-' + thumbs[i % thumbs.length] + '">' +
           thumbInner +
-          (playing ? '<span class="home-game-badge live">Playing now</span>' : '') +
+          '<div class="home-game-shade"></div>' +
+          (playing ? '<span class="home-game-badge live"><span class="home-game-live-dot"></span>Playing now</span>' : '') +
+          (hasServer ? '<span class="home-game-badge server" title="Saved server ' + esc(jobId) + '">Server saved</span>' : '') +
+          '<button class="home-game-open" data-haction="open-game" data-place-id="' + pid + '" title="Open on Roblox" aria-label="Open on Roblox">' + si('globe', 'si-12') + '</button>' +
+          '<span class="home-game-rejoin">' + (busy ? si('refresh', 'si-12 spin') + '<span>Joining...</span>' : si('play', 'si-12') + '<span>' + (hasServer ? 'Rejoin' : 'Play again') + '</span>') + '</span>' +
         '</div>' +
-        '<div class="home-game-name">' + esc(title) + '</div>' +
-        '<div class="home-game-meta"><span class="home-clock"></span>' + esc(meta) + '</div>' +
-      '</button>';
+        '<div class="home-game-body">' +
+          '<div class="home-game-name" title="' + esc(title) + '">' + esc(title) + '</div>' +
+          '<div class="home-game-meta"><span class="home-clock"></span><span class="home-game-meta-text">' + esc(meta) + '</span></div>' +
+        '</div>' +
+      '</div>';
     });
     if (!recentHtml) {
-      recentHtml = '<div class="home-empty-card">No games played yet. Launch Roblox and join a game to see it here.</div>';
+      recentHtml = '<div class="home-empty-card">' +
+        '<span class="home-empty-icon">' + si('play', 'si-16') + '</span>' +
+        '<div class="home-empty-text"><div class="home-empty-title">No games played yet</div>' +
+        '<div class="home-empty-sub">Launch Roblox and join a game \u2014 it will show up here so you can rejoin in one click.</div></div>' +
+        (host ? '<button class="home-mini-btn primary" data-haction="emu-launch">' + si('play', 'si-12') + '<span>Launch Roblox</span></button>' : '') +
+      '</div>';
     }
 
     // Activity heatmap: 16 weeks x 7 days (Mon..Sun) from real recorded activity
@@ -5395,6 +6151,16 @@
     const checkingUpdate = state.updateStatus === 'Checking...' || updateBusy;
     const emuInstallDisabled = emuBusy || emuNoModule;
     const emuNote = emuCfg && emuCfg.message && (!emuInstalled || emuBlocked) && !emuAttached ? String(emuCfg.message) : '';
+    const robInfo = robloxInstallInfo();
+    const robBusy = robInfo.busy;
+    const robInstalled = robInfo.installed;
+    const robLabel = robInfo.label;
+    const robStatus = robInfo.status;
+    const robError = robInfo.error;
+    const modProg = integ.moduleProgress || {};
+    const emuProg = integ.emulatorProgress || {};
+    const modProgressBusy = !!integ.moduleInstallBusy || !!modProg.busy;
+    const emuProgressBusy = !!integ.emulatorInstallBusy || !!emuProg.busy;
 
     root.innerHTML =
       '<div class="home-page"><div class="home-inner">' +
@@ -5419,7 +6185,7 @@
         '<div class="home-cols">' +
           '<div class="home-col-main">' +
             '<div class="home-sec-head"><span class="home-sec-title">Recently played</span>' +
-              '<button class="home-sec-link" data-haction="open-games">Browse games <span class="home-arrow">›</span></button></div>' +
+              '<div class="home-recent-head-actions">' + accountPickerHtml + '<button class="home-sec-link" data-haction="open-games">Browse games <span class="home-arrow">›</span></button></div></div>' +
             '<div class="home-recent-grid">' + recentHtml + '</div>' +
 
             '<div class="home-sec-head home-sec-gap"><span class="home-sec-title">Changelog</span>' +
@@ -5454,10 +6220,19 @@
                 '<div class="home-acc-row"><span class="home-acc-k">Module update</span><span class="home-acc-v"><span class="home-update-status">' + esc(state.updateStatus || 'Up to date') + '</span>' +
                   (updateAvail && !updateBusy ? '<button class="home-mini-btn primary" data-haction="install-update">' + si('plug', 'si-12') + '<span>Install</span></button>' : '') +
                   '<button class="home-mini-btn" data-haction="check-update"' + (checkingUpdate ? ' disabled' : '') + '>' + si('refresh', 'si-12') + '<span>Check</span></button></span></div>' +
+                (modProgressBusy ? '<div class="home-acc-row home-acc-note" data-progress-scope="module"><div class="home-progress-wrap"><div class="home-emu-note" data-progress-text>' + esc(modProg.message || 'Installing module...') + '</div>' + progressBarHtml(modProg.percent || 0) + '</div></div>' : '') +
                 '<div class="home-acc-row"><span class="home-acc-k">Emulator</span><span class="home-acc-v"><span class="' + emuCls + '" title="' + esc((emuCfg && emuCfg.message) || '') + '">' + esc(emuText) + '</span>' +
                   (host ? '<button class="home-mini-btn' + (emuInstalled || emuAttached ? '' : ' primary') + '" data-haction="emu-install"' + (emuInstallDisabled ? ' disabled' : '') + '>' + si('plug', 'si-12') + '<span>' + (emuInstalled ? 'Reinstall' : 'Install') + '</span></button>' : '') +
                   '<button class="home-mini-btn" data-haction="check-emulator"' + (emuBusy ? ' disabled' : '') + '>' + si('refresh', 'si-12') + '<span>Recheck</span></button></span></div>' +
                 (emuNote ? '<div class="home-acc-row home-acc-note"><span class="home-emu-note">' + esc(emuNote) + '</span></div>' : '') +
+                (emuProgressBusy ? '<div class="home-acc-row home-acc-note" data-progress-scope="emulator"><div class="home-progress-wrap"><div class="home-emu-note" data-progress-text>' + esc(emuProg.message || 'Installing emulator...') + '</div>' + progressBarHtml(emuProg.percent || 0) + '</div></div>' : '') +
+                '<div class="home-acc-row"><span class="home-acc-k">Roblox client</span><span class="home-acc-v"><span class="home-emu-meta" title="' + esc(emuPath) + '">' + esc(robLabel) + '</span>' +
+                  (host ? '<button class="home-mini-btn' + (robInstalled ? '' : ' primary') + '" data-haction="roblox-reinstall"' + (robBusy ? ' disabled' : '') + ' title="Download the latest Roblox version from WEAO and reinstall it">' + (robBusy ? sol('refresh', 'sol-14 setup-spin') : sol('download', 'sol-14')) + '<span>' + (robBusy ? 'Installing...' : (robInstalled ? 'Reinstall' : 'Install')) + '</span></button>' : '') +
+                '</span></div>' +
+                '<div class="home-acc-row"><span class="home-acc-k">Install version</span><div class="home-acc-v home-version-row">' +
+                  (host ? robloxInstallBlockHtml() : '<span class="home-acc-v dim">Demo mode</span>') +
+                '</div></div>' +
+                (robStatus ? '<div class="home-acc-row home-acc-note" data-progress-scope="roblox"><div class="home-progress-wrap"><div class="home-emu-note' + (robError ? ' error' : '') + '" data-progress-text>' + esc(robStatus) + '</div>' + (robBusy ? progressBarHtml(robInfo.percent || 0) : '') + '</div></div>' : '') +
                 '<div class="home-acc-row"><span class="home-acc-k">Emulator build</span><span class="home-acc-v"><span class="home-emu-meta" title="' + esc(emuPath) + '">v' + esc(emuVer) + (emuLauncher ? ' · ' + esc(emuLauncher) : '') + (emuFolder ? ' · ' + esc(emuFolder) : '') + '</span></span></div>' +
                 '<div class="home-acc-row"><span class="home-acc-k">Roblox folder</span><span class="home-acc-v">' + (host ? '<button class="home-mini-btn" data-haction="emu-folder"' + (emuBusy ? ' disabled' : '') + '>' + si('folder', 'si-12') + '<span>Choose</span></button><button class="home-mini-btn" data-haction="emu-launch">' + si('play', 'si-12') + '<span>Launch</span></button>' : '<span class="home-acc-v dim">Demo mode</span>') + '</span></div>' +
               '</div>' +
@@ -5465,6 +6240,7 @@
           '</div>' +
         '</div>' +
       '</div></div>';
+    loadRobloxVersionCatalog(false);
     ensureHomeReleases();
   }
 
@@ -5472,6 +6248,11 @@
     const root = $('view-home');
     if (!root) return;
     root.addEventListener('click', (e) => {
+      const clickedMenu = e.target.closest('.home-recent-account-wrap');
+      if (state.homeAccountMenuOpen && !clickedMenu) {
+        state.homeAccountMenuOpen = false;
+        renderHome();
+      }
       const btn = e.target.closest('[data-haction]');
       if (!btn) return;
       const act = btn.dataset.haction;
@@ -5482,6 +6263,18 @@
           if (host) post({ type: 'browser:open', url });
           else window.open(url, '_blank', 'noopener');
         }
+      } else if (act === 'rejoin-game') {
+        const pid = Number(btn.dataset.placeId || 0);
+        const entry = (state.recentGames || []).find((g) => g && Number(g.placeId) === pid);
+        if (entry) rejoinRecentGame(entry);
+      } else if (act === 'account-menu') {
+        state.homeAccountMenuOpen = !state.homeAccountMenuOpen;
+        renderHome();
+      } else if (act === 'pick-account') {
+        state.rejoinAccountId = btn.dataset.account || '';
+        state.homeAccountMenuOpen = false;
+        persistSoon();
+        renderHome();
       } else if (act === 'open-games') {
         const url = 'https://www.roblox.com/discover';
         if (host) post({ type: 'browser:open', url });
@@ -5508,11 +6301,27 @@
         openSetupModal('pick');
       } else if (act === 'emu-launch') {
         homeEmulatorLaunch();
+      } else if (act === 'roblox-reinstall') {
+        homeRobloxReinstall('');
       } else if (act === 'releases') {
         const url = 'https://github.com/Orion-Executor/Module/releases';
         if (host) post({ type: 'browser:open', url });
         else toast('Releases', 'github.com/Orion-Executor/Module/releases');
       }
+    });
+    root.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.homeAccountMenuOpen) {
+        state.homeAccountMenuOpen = false;
+        renderHome();
+        return;
+      }
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const card = e.target.closest('.home-game-card');
+      if (!card || e.target.closest('button')) return;
+      e.preventDefault();
+      const pid = Number(card.dataset.placeId || 0);
+      const entry = (state.recentGames || []).find((g) => g && Number(g.placeId) === pid);
+      if (entry) rejoinRecentGame(entry);
     });
   }
 
@@ -5578,6 +6387,9 @@
           '<label class="accounts-field"><span>Place ID</span><input class="input" data-aquick="placeId" value="' + esc(state.quickJoin.placeId) + '" placeholder="e.g. 606849621" spellcheck="false"></label>' +
           '<label class="accounts-field"><span>Job ID</span><input class="input" data-aquick="jobId" value="' + esc(state.quickJoin.jobId) + '" placeholder="Server instance ID" spellcheck="false"></label>' +
         '</div>' +
+        '<div class="accounts-quick-hint">' + (quickJoinTarget().placeId
+          ? 'Launch will join Place ' + quickJoinTarget().placeId + (quickJoinTarget().jobId ? ' on the saved server' : '') + ' as the selected account. Clear the fields to open Roblox home.'
+          : 'Leave empty to open Roblox home, or fill Place ID (and optional Job ID) to join directly when launching an account.') + '</div>' +
       '</div>';
 
     // Saved accounts
@@ -5598,7 +6410,7 @@
         const initial = disp.trim().charAt(0).toUpperCase() || uname.trim().charAt(0).toUpperCase() || 'A';
         const meta = [];
         if (acc.userId) meta.push('ID ' + acc.userId);
-        meta.push('last used ' + (formatLastUsed(acc.savedAt) || 'unknown'));
+        meta.push('last used ' + (formatLastUsed(acc.lastUsedAt || acc.savedAt) || 'unknown'));
         if (acc.hasCookie === false) meta.push('Cookie missing');
         html += '<div class="accounts-card account-card" data-account="' + esc(accId) + '">' +
           '<span class="account-avatar">' +
@@ -5612,7 +6424,7 @@
             '<div class="account-meta">' + esc(meta.join('  ·  ')) + '</div>' +
           '</div>' +
           '<div class="account-actions">' +
-            '<button class="browser-btn primary account-action-btn" data-aaction="launch" data-account="' + esc(accId) + '"' + (state.accountsBusy ? ' disabled' : '') + '>Launch</button>' +
+            '<button class="browser-btn primary account-action-btn" data-aaction="launch" data-account="' + esc(accId) + '"' + (state.accountsBusy ? ' disabled' : '') + ' title="' + (quickJoinTarget().placeId ? 'Join Place ' + quickJoinTarget().placeId + ' as this account' : 'Launch Roblox as this account') + '">' + (quickJoinTarget().placeId ? 'Join' : 'Launch') + '</button>' +
             '<button class="browser-btn icon-btn account-action-btn" data-aaction="copy-cookie" data-account="' + esc(accId) + '" title="Copy .ROBLOSECURITY cookie"' + (acc.hasCookie === false ? ' disabled' : '') + '>' + ai('copy') + '</button>' +
             '<button class="browser-btn icon-btn account-action-btn" data-aaction="delete" data-account="' + esc(accId) + '" title="Remove account"' + (state.accountsBusy ? ' disabled' : '') + '>' + ai('trash') + '</button>' +
           '</div>' +
@@ -5991,6 +6803,7 @@
     initEditorToolbar();
     initSidebar();
     initSettingsDelegation();
+    initRobloxInstallDelegation();
     initExplorerDelegation();
 
     renderTabs();
@@ -6009,6 +6822,14 @@
 
     // Refresh relative timestamps in explorer header while visible
     setInterval(() => { if (state.view === 'explorer') renderExplorerHeader(); }, 1000);
+    // Explorer auto-refresh: only while the Explorer tab is open (and the
+    // window is visible), every 3 seconds. Preserves expansion, selection and
+    // scroll position via refreshExplorerTree.
+    setInterval(() => {
+      if (state.view !== 'explorer' || document.hidden) return;
+      if (!host || !integ.bridgeOnline || !state.explorerBuilt) return;
+      refreshExplorerTree({ auto: true });
+    }, 3000);
 
     // Boot screen (SUQUI BootWindow layout): halftone field, progress bar, stage text.
     const splash = $('splash');

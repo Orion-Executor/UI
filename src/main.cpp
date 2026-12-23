@@ -8,6 +8,7 @@
 
 #include <WebView2.h>
 #include <winhttp.h>
+#include <winver.h>
 #include <WebView2EnvironmentOptions.h>
 #include <commdlg.h>
 #include <dwmapi.h>
@@ -20,11 +21,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <array>
 #include <bcrypt.h>
 #include <wincrypt.h>
@@ -41,6 +44,7 @@
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "version.lib")
 
 namespace
 {
@@ -642,11 +646,13 @@ struct WinHttpAttemptResult
     DWORD winError = 0;
     DWORD status = 0;
     std::string data;
+    std::string headers;
     std::string error;
 };
 
 WinHttpAttemptResult WinHttpHttpsAttempt(DWORD accessType, const wchar_t* method, const std::wstring& hostName,
-                                         const std::wstring& path, const std::string& body, const wchar_t* extraHeaders)
+                                         const std::wstring& path, const std::string& body, const wchar_t* extraHeaders,
+                                         const std::function<void(uint64_t, uint64_t)>& onProgress = {})
 {
     WinHttpAttemptResult result;
     HINTERNET session = WinHttpOpen(L"OrionUI/1.0", accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -677,10 +683,19 @@ WinHttpAttemptResult WinHttpHttpsAttempt(DWORD accessType, const wchar_t* method
     }
     DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+    bool hasCustomUserAgent = false;
+    if (extraHeaders)
+    {
+        std::wstring lowerExtra = extraHeaders;
+        for (wchar_t& ch : lowerExtra)
+            ch = static_cast<wchar_t>(towlower(ch));
+        hasCustomUserAgent = lowerExtra.find(L"user-agent:") != std::wstring::npos;
+    }
     std::wstring headers =
         L"Accept: application/json,text/html;q=0.9,*/*;q=0.8\r\n"
-        L"Accept-Language: en-US,en;q=0.9\r\n"
-        L"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n";
+        L"Accept-Language: en-US,en;q=0.9\r\n";
+    if (!hasCustomUserAgent)
+        headers += L"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n";
     if (extraHeaders)
         headers += extraHeaders;
     BOOL ok = WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(-1),
@@ -696,13 +711,36 @@ WinHttpAttemptResult WinHttpHttpsAttempt(DWORD accessType, const wchar_t* method
     }
     DWORD status = 0;
     DWORD statusSize = sizeof(status);
+    uint64_t totalBytes = 0;
     if (ok)
     {
         WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                             &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
         result.status = status;
         result.gotResponse = true;
+        wchar_t lengthBuf[64]{};
+        DWORD lengthSize = sizeof(lengthBuf);
+        if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, lengthBuf,
+                                &lengthSize, WINHTTP_NO_HEADER_INDEX))
+        {
+            for (const wchar_t* p = lengthBuf; *p >= L'0' && *p <= L'9'; ++p)
+                totalBytes = totalBytes * 10 + static_cast<uint64_t>(*p - L'0');
+        }
+        DWORD headerBytes = 0;
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
+                            WINHTTP_NO_OUTPUT_BUFFER, &headerBytes, WINHTTP_NO_HEADER_INDEX);
+        if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && headerBytes > 0)
+        {
+            std::wstring raw(static_cast<size_t>(headerBytes / sizeof(wchar_t)), L'\0');
+            DWORD copied = headerBytes;
+            if (WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, raw.data(),
+                                    &copied, WINHTTP_NO_HEADER_INDEX))
+                result.headers = WideToUtf8(raw.c_str());
+        }
     }
+    uint64_t lastReported = 0;
+    if (ok && onProgress)
+        onProgress(0, totalBytes);
     while (ok)
     {
         DWORD available = 0;
@@ -719,29 +757,100 @@ WinHttpAttemptResult WinHttpHttpsAttempt(DWORD accessType, const wchar_t* method
         if (!WinHttpReadData(request, chunk.data(), available, &read) || read == 0)
             break;
         result.data.append(chunk.data(), read);
-        if (result.data.size() > 128u * 1024u * 1024u)
+        if (onProgress)
+        {
+            const uint64_t received = static_cast<uint64_t>(result.data.size());
+            if (received - lastReported >= 256u * 1024u || (totalBytes > 0 && received >= totalBytes))
+            {
+                lastReported = received;
+                onProgress(received, totalBytes);
+            }
+        }
+        if (result.data.size() > 512u * 1024u * 1024u)
             break;
     }
+    if (ok && onProgress && totalBytes > 0 && result.data.size() < totalBytes)
+        onProgress(static_cast<uint64_t>(result.data.size()), totalBytes);
     WinHttpCloseHandle(request);
     WinHttpCloseHandle(connect);
     WinHttpCloseHandle(session);
     if (!ok)
     {
         result.data.clear();
+        result.headers.clear();
         result.error = "Request to " + WideToUtf8(hostName) + " failed";
         return result;
     }
     result.ok = (status == 200);
     if (!result.ok)
-    {
-        result.data.clear();
         result.error = "HTTP " + std::to_string(status) + " from " + WideToUtf8(hostName);
-    }
     return result;
 }
 
+// Returns the first response even when the status is not 200 (needed for the
+// Roblox auth-ticket endpoint, which answers 403 with an x-csrf-token header
+// before issuing the rbx-authentication-ticket on the second POST).
+WinHttpAttemptResult WinHttpHttpsExchange(const wchar_t* method, const std::wstring& hostName,
+                                          const std::wstring& path, const std::string& body,
+                                          const wchar_t* extraHeaders)
+{
+    static const DWORD kModes[] = {WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                   WINHTTP_ACCESS_TYPE_NO_PROXY};
+    WinHttpAttemptResult last;
+    for (DWORD mode : kModes)
+    {
+        WinHttpAttemptResult attempt = WinHttpHttpsAttempt(mode, method, hostName, path, body, extraHeaders);
+        if (attempt.gotResponse)
+            return attempt;
+        last = std::move(attempt);
+    }
+    if (last.winError != 0)
+        last.error += " (WinHTTP error " + std::to_string(last.winError) + ")";
+    return last;
+}
+
+std::string HttpHeaderValue(const std::string& headers, const char* name)
+{
+    const std::string needle(name);
+    std::istringstream iss(headers);
+    std::string line;
+    while (std::getline(iss, line))
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos)
+            continue;
+        std::string key = line.substr(0, colon);
+        if (key.size() != needle.size())
+            continue;
+        bool match = true;
+        for (size_t i = 0; i < key.size(); ++i)
+        {
+            if (std::tolower(static_cast<unsigned char>(key[i])) !=
+                std::tolower(static_cast<unsigned char>(needle[i])))
+            {
+                match = false;
+                break;
+            }
+        }
+        if (!match)
+            continue;
+        std::string value = line.substr(colon + 1);
+        size_t start = 0;
+        while (start < value.size() && (unsigned char)value[start] <= ' ')
+            ++start;
+        size_t end = value.size();
+        while (end > start && (unsigned char)value[end - 1] <= ' ')
+            --end;
+        return value.substr(start, end - start);
+    }
+    return {};
+}
+
 bool WinHttpHttpsRequest(const wchar_t* method, const std::wstring& hostName, const std::wstring& path,
-                         const std::string& body, const wchar_t* extraHeaders, std::string& response, std::string& error)
+                         const std::string& body, const wchar_t* extraHeaders, std::string& response, std::string& error,
+                         const std::function<void(uint64_t, uint64_t)>& onProgress = {})
 {
     // WinHTTP's automatic proxy (WPAD/PAC) can time out even when the configured
     // proxy / direct connection works (WinHTTP error 12002). Try the default
@@ -752,7 +861,7 @@ bool WinHttpHttpsRequest(const wchar_t* method, const std::wstring& hostName, co
     bool haveLast = false;
     for (DWORD mode : kModes)
     {
-        WinHttpAttemptResult attempt = WinHttpHttpsAttempt(mode, method, hostName, path, body, extraHeaders);
+        WinHttpAttemptResult attempt = WinHttpHttpsAttempt(mode, method, hostName, path, body, extraHeaders, onProgress);
         if (attempt.ok)
         {
             response = std::move(attempt.data);
@@ -791,6 +900,108 @@ bool WinHttpPostJsonHttps(const std::wstring& hostName, const std::wstring& path
                           std::string& response, std::string& error)
 {
     return WinHttpHttpsRequest(L"POST", hostName, path, body, L"Content-Type: application/json\r\n", response, error);
+}
+
+// Returns the last .ROBLOSECURITY cookie value found in Set-Cookie response
+// headers. Roblox rotates the cookie on some responses (including ticket
+// redemption / session refresh) and expects clients to store the new value.
+std::string ExtractRobloxCookieFromSetCookie(const std::string& headers)
+{
+    const std::string key = "set-cookie";
+    const std::string marker = ".ROBLOSECURITY=";
+    std::string found;
+    std::istringstream iss(headers);
+    std::string line;
+    while (std::getline(iss, line))
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos)
+            continue;
+        std::string name = line.substr(0, colon);
+        if (name.size() != key.size())
+            continue;
+        bool match = true;
+        for (size_t i = 0; i < name.size(); ++i)
+        {
+            if (std::tolower(static_cast<unsigned char>(name[i])) != key[i])
+            {
+                match = false;
+                break;
+            }
+        }
+        if (!match)
+            continue;
+        const std::string value = line.substr(colon + 1);
+        const size_t pos = value.find(marker);
+        if (pos == std::string::npos)
+            continue;
+        size_t start = pos + marker.size();
+        size_t end = value.find(';', start);
+        if (end == std::string::npos)
+            end = value.size();
+        while (start < end && (unsigned char)value[start] <= ' ')
+            ++start;
+        while (end > start && (unsigned char)value[end - 1] <= ' ')
+            --end;
+        const std::string cookie = value.substr(start, end - start);
+        if (!cookie.empty())
+            found = cookie;
+    }
+    return found;
+}
+
+// Exchanges a .ROBLOSECURITY cookie for a one-time rbx-authentication-ticket.
+// Roblox requires an X-CSRF-TOKEN header on the auth-ticket POST; the first
+// unauthenticated POST answers 403 with x-csrf-token and we retry once with it.
+// rotatedCookie receives a new .ROBLOSECURITY value when Roblox sends one via
+// Set-Cookie (cookie rotation); callers that own a stored cookie must save it.
+bool FetchRobloxAuthTicket(const std::string& cookie, std::string& ticket, std::string& rotatedCookie,
+                           std::string& error)
+{
+    ticket.clear();
+    rotatedCookie.clear();
+    if (cookie.empty())
+    {
+        error = "Cookie is missing for this account";
+        return false;
+    }
+    const std::wstring baseHeaders =
+        L"Cookie: .ROBLOSECURITY=" + Utf8ToWide(cookie) +
+        L"\r\nOrigin: https://www.roblox.com\r\nReferer: https://www.roblox.com/"
+        L"\r\nContent-Type: application/json\r\n";
+    WinHttpAttemptResult res = WinHttpHttpsExchange(L"POST", L"auth.roblox.com", L"/v1/authentication-ticket", "{}",
+                                                    baseHeaders.c_str());
+    ticket = HttpHeaderValue(res.headers, "rbx-authentication-ticket");
+    {
+        const std::string next = ExtractRobloxCookieFromSetCookie(res.headers);
+        if (!next.empty())
+            rotatedCookie = next;
+    }
+    if (ticket.empty())
+    {
+        const std::string csrf = HttpHeaderValue(res.headers, "x-csrf-token");
+        if (!csrf.empty() && res.gotResponse)
+        {
+            const std::wstring headers2 = baseHeaders + L"X-CSRF-TOKEN: " + Utf8ToWide(csrf) + L"\r\n";
+            res = WinHttpHttpsExchange(L"POST", L"auth.roblox.com", L"/v1/authentication-ticket", "{}",
+                                       headers2.c_str());
+            ticket = HttpHeaderValue(res.headers, "rbx-authentication-ticket");
+            const std::string next = ExtractRobloxCookieFromSetCookie(res.headers);
+            if (!next.empty())
+                rotatedCookie = next;
+        }
+    }
+    if (!ticket.empty())
+        return true;
+    if (!res.gotResponse)
+        error = res.error.empty() ? "Could not reach auth.roblox.com" : res.error;
+    else if (res.status == 401 || res.status == 403)
+        error = "Cookie is invalid or expired - log in again or re-add this account";
+    else
+        error = "Roblox did not issue an auth ticket (HTTP " + std::to_string(res.status) + ")";
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,6 +1407,8 @@ fs::path RobloxCookieFile()
     return LocalAppData() / L"Roblox" / L"LocalStorage" / L"RobloxCookies.dat";
 }
 
+std::string ReadRobloxCookieFromDat(const fs::path& path);
+
 bool SafeAccountId(const std::string& id)
 {
     if (id.empty() || id.size() > 80)
@@ -1317,9 +1530,17 @@ bool SaveAccountFromCookie(const json& msg, std::string& error)
     fs::create_directories(folder, ec);
     const std::string id = MakeAccountId(username, userId);
     const fs::path cookieDst = folder / (Utf8ToWide(id) + L".dat");
-    if (!CopyFileBinary(cookieSrc, cookieDst))
+    // Store the raw .ROBLOSECURITY value so launching can fetch an auth ticket
+    // without touching RobloxCookies.dat (old builds copied the whole jar).
+    const std::string cookie = ReadRobloxCookieFromDat(cookieSrc);
+    if (cookie.empty())
     {
-        error = "Could not copy Roblox cookies";
+        error = "Could not read the .ROBLOSECURITY cookie from RobloxCookies.dat (log into Roblox first)";
+        return false;
+    }
+    if (!WriteFileText(cookieDst, cookie))
+    {
+        error = "Could not save the account cookie";
         return false;
     }
     const double savedAt = static_cast<double>(
@@ -1358,6 +1579,27 @@ std::string SanitizeRobloxCookie(const std::string& raw)
         c = c.substr(1, c.size() - 2);
     trim(c);
     return c;
+}
+
+// Saved account cookies are stored as the raw .ROBLOSECURITY value, but older
+// builds copied RobloxCookies.dat (JSON + DPAPI blob) into the .dat file. Read
+// both formats transparently so existing accounts keep working.
+std::string AccountCookieFromFile(const fs::path& path)
+{
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec))
+        return {};
+    std::string raw;
+    if (!ReadFileText(path, raw) || raw.empty())
+        return {};
+    const size_t first = raw.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos && raw[first] == '{')
+    {
+        const std::string fromJar = ReadRobloxCookieFromDat(path);
+        if (!fromJar.empty())
+            return fromJar;
+    }
+    return SanitizeRobloxCookie(raw);
 }
 
 // Validate a .ROBLOSECURITY cookie against Roblox and save it as a launchable
@@ -1443,14 +1685,14 @@ std::string ReadAccountCookie(const std::string& id, std::string& error)
         error = "Invalid account id";
         return {};
     }
-    std::string raw;
     const fs::path cookie = AccountsFolder() / (Utf8ToWide(id) + L".dat");
-    if (!ReadFileText(cookie, raw) || raw.empty())
+    const std::string value = AccountCookieFromFile(cookie);
+    if (value.empty())
     {
         error = "Cookie missing for this account";
         return {};
     }
-    return SanitizeRobloxCookie(raw);
+    return value;
 }
 
 struct RobloxVersionFolder
@@ -1565,6 +1807,9 @@ std::vector<RobloxVersionFolder> DetectRobloxVersionFolders()
     return out;
 }
 
+void LoadEmulatorFolderOverride();
+extern std::wstring g_emulatorFolderOverride;
+
 std::wstring FindRobloxPlayerExecutable()
 {
     const auto pids = OrionUI::FindRobloxProcesses();
@@ -1582,6 +1827,17 @@ std::wstring FindRobloxPlayerExecutable()
         }
         CloseHandle(process);
     }
+    // Prefer the version the user explicitly installed/selected (stored in
+    // %LOCALAPPDATA%\Orion\emulator-folder.txt), then fall back to the newest
+    // Roblox version folder. Paths are always derived from %LOCALAPPDATA%.
+    LoadEmulatorFolderOverride();
+    if (!g_emulatorFolderOverride.empty())
+    {
+        const fs::path overrideExe = fs::path(g_emulatorFolderOverride) / L"RobloxPlayerBeta.exe";
+        std::error_code overrideEc;
+        if (fs::is_regular_file(overrideExe, overrideEc) && !overrideEc)
+            return overrideExe.wstring();
+    }
     fs::path best;
     fs::file_time_type bestTime{};
     for (const auto& version : DetectRobloxVersionFolders())
@@ -1595,38 +1851,400 @@ std::wstring FindRobloxPlayerExecutable()
     return best.empty() ? std::wstring{} : best.wstring();
 }
 
-bool LaunchSavedAccounts(const std::vector<std::string>& ids, std::vector<std::string>& launched, std::string& error)
+std::string SavedAccountDisplayName(const std::string& id)
 {
+    const fs::path record = AccountsFolder() / (Utf8ToWide(id) + L".json");
+    std::string raw;
+    if (ReadFileText(record, raw) && !raw.empty())
+    {
+        const json parsed = json::parse(raw, nullptr, false);
+        if (!parsed.is_discarded() && parsed.is_object())
+        {
+            const std::string display = parsed.value("displayName", std::string{});
+            if (!display.empty())
+                return display;
+            const std::string username = parsed.value("username", std::string{});
+            if (!username.empty())
+                return username;
+        }
+    }
+    return id;
+}
+
+void MarkSavedAccountLaunched(const std::string& id, uint64_t placeId)
+{
+    const fs::path record = AccountsFolder() / (Utf8ToWide(id) + L".json");
+    std::string raw;
+    if (!ReadFileText(record, raw) || raw.empty())
+        return;
+    json parsed = json::parse(raw, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object())
+        return;
+    const double now = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    parsed["lastUsedAt"] = now;
+    if (placeId)
+        parsed["placeId"] = placeId;
+    WriteFileText(record, parsed.dump());
+}
+
+// Job IDs are UUID-like tokens; reject anything that could break the
+// PlaceLauncher URL or the command line.
+std::string NormalizeJobId(const std::string& raw)
+{
+    size_t a = 0, b = raw.size();
+    while (a < b && (unsigned char)raw[a] <= ' ') ++a;
+    while (b > a && (unsigned char)raw[b - 1] <= ' ') --b;
+    if (b - a > 96)
+        return {};
+    std::string job;
+    for (size_t i = a; i < b; ++i)
+    {
+        const char c = raw[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return {};
+        job.push_back(c);
+    }
+    return job;
+}
+
+void ReadSavedAccountIdentity(const std::string& id, uint64_t& userId, std::string& username)
+{
+    userId = 0;
+    const fs::path record = AccountsFolder() / (Utf8ToWide(id) + L".json");
+    std::string raw;
+    if (!ReadFileText(record, raw) || raw.empty())
+        return;
+    const json parsed = json::parse(raw, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object())
+        return;
+    username = parsed.value("username", std::string{});
+    if (parsed.contains("userId"))
+    {
+        if (parsed["userId"].is_number_unsigned())
+            userId = parsed["userId"].get<uint64_t>();
+        else if (parsed["userId"].is_number_integer())
+            userId = static_cast<uint64_t>(parsed["userId"].get<long long>());
+        else if (parsed["userId"].is_string())
+        {
+            try
+            {
+                userId = std::stoull(parsed["userId"].get<std::string>());
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+}
+
+bool CheckCookieIdentity(const std::string& cookie, uint64_t& userId, std::string& username)
+{
+    userId = 0;
+    username.clear();
+    if (cookie.empty())
+        return false;
+    const std::wstring cookieHeader = L"Cookie: .ROBLOSECURITY=" + Utf8ToWide(cookie) + L"\r\n";
+    std::string body;
+    std::string reqError;
+    if (!WinHttpHttpsRequest(L"GET", L"users.roblox.com", L"/v1/users/authenticated", {}, cookieHeader.c_str(), body,
+                             reqError))
+        return false;
+    const json info = json::parse(body, nullptr, false);
+    if (info.is_discarded() || !info.is_object() || !info.contains("id"))
+        return false;
+    if (info["id"].is_number_unsigned())
+        userId = info["id"].get<uint64_t>();
+    else if (info["id"].is_number_integer())
+        userId = static_cast<uint64_t>(info["id"].get<long long>());
+    username = info.value("name", std::string{});
+    return userId != 0 || !username.empty();
+}
+
+bool CookieMatchesSavedAccount(const std::string& id, const std::string& cookie)
+{
+    uint64_t expectedUser = 0;
+    std::string expectedName;
+    ReadSavedAccountIdentity(id, expectedUser, expectedName);
+    uint64_t gotUser = 0;
+    std::string gotName;
+    if (!CheckCookieIdentity(cookie, gotUser, gotName))
+        return false;
+    return (expectedUser && gotUser == expectedUser) ||
+           (!expectedName.empty() && _stricmp(gotName.c_str(), expectedName.c_str()) == 0);
+}
+
+// Fetches an auth ticket for a saved account. If the stored cookie is stale,
+// RobloxCookies.dat may already hold a newer rotated cookie for the same
+// account (written by the last Roblox client); retry with it and persist it.
+bool FetchAuthTicketForAccount(const std::string& id, std::string& cookie, std::string& ticket,
+                               std::string& rotated, std::string& error)
+{
+    if (FetchRobloxAuthTicket(cookie, ticket, rotated, error))
+        return true;
+    const std::string firstError = error;
+    const std::string jarCookie = ReadRobloxCookieFromDat(RobloxCookieFile());
+    if (!jarCookie.empty() && jarCookie != cookie && CookieMatchesSavedAccount(id, jarCookie))
+    {
+        cookie = jarCookie;
+        if (FetchRobloxAuthTicket(cookie, ticket, rotated, error))
+        {
+            WriteFileText(AccountsFolder() / (Utf8ToWide(id) + L".dat"), cookie);
+            return true;
+        }
+    }
+    error = firstError;
+    return false;
+}
+
+// Roblox clients redeem the auth ticket for a fresh session and write the new
+// .ROBLOSECURITY into RobloxCookies.dat (invalidating the old cookie in the
+// process). Wait for that write and copy the new cookie into the saved account
+// so the account can be launched again later.
+bool WaitForRotatedAccountCookie(const std::string& id, const std::string& oldCookie, std::string& newCookieOut,
+                                 DWORD timeoutMs = 20000)
+{
+    newCookieOut.clear();
+    uint64_t expectedUser = 0;
+    std::string expectedName;
+    ReadSavedAccountIdentity(id, expectedUser, expectedName);
+    const fs::path jar = RobloxCookieFile();
+    const fs::path accountCookie = AccountsFolder() / (Utf8ToWide(id) + L".dat");
+    const uint64_t start = GetTickCount64();
+    std::string rejected;
+    while (GetTickCount64() - start < timeoutMs)
+    {
+        Sleep(150);
+        const std::string candidate = ReadRobloxCookieFromDat(jar);
+        if (candidate.empty() || candidate == oldCookie || candidate == rejected)
+            continue;
+        uint64_t gotUser = 0;
+        std::string gotName;
+        if (!CheckCookieIdentity(candidate, gotUser, gotName))
+        {
+            Sleep(500);
+            continue;
+        }
+        const bool matches =
+            (expectedUser && gotUser == expectedUser) ||
+            (!expectedName.empty() && _stricmp(gotName.c_str(), expectedName.c_str()) == 0);
+        if (!matches)
+        {
+            rejected = candidate;
+            continue;
+        }
+        if (WriteFileText(accountCookie, candidate))
+        {
+            newCookieOut = candidate;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+uint64_t NextBrowserTrackerId()
+{
+    static std::atomic<uint64_t> counter{0};
+    const uint64_t now = GetTickCount64();
+    return 1000000000ULL + ((now + counter.fetch_add(1) * 7919ULL) * 2654435761ULL) % 9000000000ULL;
+}
+
+// Starts RobloxPlayerBeta.exe directly with a one-time auth ticket. With a
+// placeId it joins that place (and server when jobId is set) via the same
+// PlaceLauncher URL Roblox Account Manager uses; without one it opens the
+// Roblox app signed in as the ticket's account.
+bool LaunchRobloxWithTicket(const std::wstring& exe, const std::string& ticket, uint64_t placeId,
+                            const std::string& jobId)
+{
+    if (exe.empty() || ticket.empty())
+        return false;
+    const uint64_t nowMs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    const uint64_t tracker = NextBrowserTrackerId();
+    std::wstring args = L"--app -t \"" + Utf8ToWide(ticket) + L"\"";
+    if (placeId > 0)
+    {
+        std::wstring url = L"https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=";
+        url += jobId.empty() ? L"RequestGame" : L"RequestGameJob";
+        url += L"&browserTrackerId=" + std::to_wstring(tracker);
+        url += L"&placeId=" + std::to_wstring(placeId);
+        if (!jobId.empty())
+            url += L"&gameId=" + Utf8ToWide(jobId);
+        url += L"&isPlayTogetherGame=false";
+        args += L" -j \"" + url + L"\"";
+    }
+    args += L" -b " + std::to_wstring(tracker) + L" --launchtime=" + std::to_wstring(nowMs) +
+            L" --rloc en_us --gloc en_us";
+    HINSTANCE launched = ShellExecuteW(nullptr, L"open", exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<intptr_t>(launched) > 32;
+}
+
+// Launches one or more saved accounts using per-account auth tickets, so each
+// client is signed in as its own account and RobloxCookies.dat is never
+// overwritten (which used to race with the client startup).
+bool LaunchSavedAccounts(const std::vector<std::string>& ids, uint64_t placeId, const std::string& rawJobId,
+                         std::vector<std::string>& launched, std::vector<std::string>& failed, std::string& error)
+{
+    const std::string jobId = NormalizeJobId(rawJobId);
+    if (!rawJobId.empty() && jobId.empty())
+    {
+        error = "Invalid server Job ID";
+        return false;
+    }
+    if (placeId == 0 && !jobId.empty())
+    {
+        error = "Place ID is required when a Job ID is set";
+        return false;
+    }
     const std::wstring exe = FindRobloxPlayerExecutable();
     if (exe.empty())
     {
         error = "RobloxPlayerBeta.exe was not found";
         return false;
     }
-    const fs::path cookiePath = RobloxCookieFile();
-    std::string originalCookie;
-    const bool hadOriginal = ReadFileText(cookiePath, originalCookie) && !originalCookie.empty();
     const fs::path folder = AccountsFolder();
-    bool any = false;
+    std::vector<std::string> seenIds;
     for (const auto& id : ids)
     {
-        if (!SafeAccountId(id))
+        if (!SafeAccountId(id) || std::find(seenIds.begin(), seenIds.end(), id) != seenIds.end())
             continue;
-        const fs::path savedCookie = folder / (Utf8ToWide(id) + L".dat");
-        if (!CopyFileBinary(savedCookie, cookiePath))
-            continue;
-        HINSTANCE launchedExe = ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        if (reinterpret_cast<intptr_t>(launchedExe) <= 32)
-            continue;
-        launched.push_back(id);
-        any = true;
-        Sleep(1600);
+        seenIds.push_back(id);
     }
-    if (hadOriginal)
-        WriteFileText(cookiePath, originalCookie);
-    if (!any)
-        error = "No saved account with cookies could be launched";
-    return any;
+    for (const auto& id : seenIds)
+    {
+        const std::string name = SavedAccountDisplayName(id);
+        std::string cookie = AccountCookieFromFile(folder / (Utf8ToWide(id) + L".dat"));
+        if (cookie.empty())
+        {
+            failed.push_back(name + ": cookie missing");
+            continue;
+        }
+        std::string ticket;
+        std::string rotated;
+        std::string ticketError;
+        if (!FetchAuthTicketForAccount(id, cookie, ticket, rotated, ticketError))
+        {
+            failed.push_back(name + ": " + ticketError);
+            continue;
+        }
+        const fs::path accountCookie = folder / (Utf8ToWide(id) + L".dat");
+        if (!rotated.empty() && rotated != cookie)
+        {
+            WriteFileText(accountCookie, rotated);
+            cookie = rotated;
+        }
+        if (!LaunchRobloxWithTicket(exe, ticket, placeId, jobId))
+        {
+            failed.push_back(name + ": could not start Roblox");
+            continue;
+        }
+        launched.push_back(id);
+        MarkSavedAccountLaunched(id, placeId);
+        // Never block the next account launch on Roblox redeeming its ticket:
+        // each client writes its rotated cookie to RobloxCookies.dat on its own
+        // schedule, so a background watcher keeps the saved account in sync.
+        std::thread([id, cookie]() {
+            std::string refreshed;
+            WaitForRotatedAccountCookie(id, cookie, refreshed, 15000);
+        }).detach();
+    }
+    if (launched.empty())
+    {
+        if (failed.empty())
+            error = "No saved account with cookies could be launched";
+        else
+        {
+            error = failed.front();
+            for (size_t i = 1; i < failed.size(); ++i)
+                error += "; " + failed[i];
+        }
+        return false;
+    }
+    if (!failed.empty())
+        error = "Some accounts failed: " + failed.front();
+    return true;
+}
+
+// Rejoins a place/server using either a saved account's cookie or the current
+// Roblox session cookie (accountId empty).
+bool LaunchRobloxGame(const std::string& accountId, uint64_t placeId, const std::string& rawJobId,
+                      std::string& launchedAs, std::string& error)
+{
+    if (placeId == 0)
+    {
+        error = "Invalid Place ID";
+        return false;
+    }
+    const std::string jobId = NormalizeJobId(rawJobId);
+    if (!rawJobId.empty() && jobId.empty())
+    {
+        error = "Invalid server Job ID";
+        return false;
+    }
+    const std::wstring exe = FindRobloxPlayerExecutable();
+    if (exe.empty())
+    {
+        error = "RobloxPlayerBeta.exe was not found";
+        return false;
+    }
+    std::string cookie;
+    const fs::path accountCookie =
+        accountId.empty() ? fs::path{} : AccountsFolder() / (Utf8ToWide(accountId) + L".dat");
+    if (!accountId.empty())
+    {
+        if (!SafeAccountId(accountId))
+        {
+            error = "Invalid account id";
+            return false;
+        }
+        launchedAs = SavedAccountDisplayName(accountId);
+        cookie = AccountCookieFromFile(accountCookie);
+        if (cookie.empty())
+        {
+            error = "Cookie is missing for " + launchedAs;
+            return false;
+        }
+    }
+    else
+    {
+        launchedAs = "Current session";
+        cookie = ReadRobloxCookieFromDat(RobloxCookieFile());
+        if (cookie.empty())
+        {
+            error = "No Roblox session found - log in to Roblox or choose a saved account";
+            return false;
+        }
+    }
+    std::string ticket;
+    std::string rotated;
+    std::string ticketError;
+    const bool ticketOk = accountId.empty() ? FetchRobloxAuthTicket(cookie, ticket, rotated, ticketError)
+                                            : FetchAuthTicketForAccount(accountId, cookie, ticket, rotated, ticketError);
+    if (!ticketOk)
+    {
+        error = ticketError;
+        return false;
+    }
+    if (!accountId.empty() && !rotated.empty() && rotated != cookie)
+    {
+        WriteFileText(accountCookie, rotated);
+        cookie = rotated;
+    }
+    if (!LaunchRobloxWithTicket(exe, ticket, placeId, jobId))
+    {
+        error = "Could not start Roblox";
+        return false;
+    }
+    if (!accountId.empty())
+    {
+        MarkSavedAccountLaunched(accountId, placeId);
+        std::thread([accountId, cookie]() {
+            std::string refreshed;
+            WaitForRotatedAccountCookie(accountId, cookie, refreshed, 15000);
+        }).detach();
+    }
+    return true;
 }
 
 json BrowserFetchScriptBlox(const std::string& query, int page, std::string& error)
@@ -2277,8 +2895,10 @@ ModuleReleaseInfo CheckModuleUpdate()
     return info;
 }
 
-bool InstallModuleUpdate(std::string& message, std::string& error)
+bool InstallModuleUpdate(std::string& message, std::string& error,
+                         const std::function<void(int, const std::string&)>& progress = {})
 {
+    if (progress) progress(2, "Checking module release...");
     ModuleReleaseInfo pending;
     {
         std::lock_guard<std::mutex> lock(g_moduleReleaseMutex);
@@ -2295,8 +2915,19 @@ bool InstallModuleUpdate(std::string& message, std::string& error)
     std::string reqError;
     std::wstring host;
     std::wstring path;
-    if (!SplitHttpsUrl(pending.dllUrl, host, path) ||
-        !WinHttpHttpsRequest(L"GET", host, path, {}, nullptr, dllBytes, reqError))
+    if (!SplitHttpsUrl(pending.dllUrl, host, path))
+    {
+        error = "Could not download Module.dll";
+        return false;
+    }
+    if (progress) progress(6, "Downloading Module.dll...");
+    auto onBytes = [&](uint64_t received, uint64_t total) {
+        if (!progress)
+            return;
+        const int percent = total > 0 ? 6 + static_cast<int>((std::min<uint64_t>(received, total) * 84) / total) : 48;
+        progress(percent, "Downloading Module.dll...");
+    };
+    if (!WinHttpHttpsRequest(L"GET", host, path, {}, nullptr, dllBytes, reqError, onBytes))
     {
         error = reqError.empty() ? "Could not download Module.dll" : reqError;
         return false;
@@ -2306,6 +2937,7 @@ bool InstallModuleUpdate(std::string& message, std::string& error)
         error = "Downloaded Module.dll is invalid";
         return false;
     }
+    if (progress) progress(92, "Verifying Module.dll...");
     if (!pending.sumsUrl.empty())
     {
         std::string sumsBody;
@@ -2353,6 +2985,7 @@ bool InstallModuleUpdate(std::string& message, std::string& error)
         }
         return true;
     };
+    if (progress) progress(96, "Installing Module.dll...");
     const fs::path installed = LocalAppData() / L"Roblox" / L"Versions" / L"Orion" / L"Module.dll";
     if (!writeTarget(installed))
     {
@@ -2360,6 +2993,7 @@ bool InstallModuleUpdate(std::string& message, std::string& error)
         return false;
     }
     message = "Updated to v" + pending.latestVersion + " (restart Roblox to finish)";
+    if (progress) progress(100, "Module installed");
     {
         std::lock_guard<std::mutex> lock(g_moduleReleaseMutex);
         g_moduleRelease.available = false;
@@ -2600,8 +3234,10 @@ bool LocalFileMatchesEmulatorReleaseSum(const fs::path& localPath, const Emulato
 // Downloads the emulator DLL from Orion-Executor/Emulator releases directly
 // into targetFolder\RobloxPlayerBeta.dll (never next to OrionUI.exe), verifies
 // it against artifacts.sha256 and backs up the stock Roblox DLL once.
-bool DownloadEmulatorDllForFolder(const fs::path& targetFolder, std::string& message, std::string& error, bool force = false)
+bool DownloadEmulatorDllForFolder(const fs::path& targetFolder, std::string& message, std::string& error, bool force = false,
+                                  const std::function<void(int, const std::string&)>& progress = {})
 {
+    if (progress) progress(3, "Checking emulator release...");
     const fs::path targetDll = targetFolder / L"RobloxPlayerBeta.dll";
     const EmulatorReleaseInfo rel = SelectEmulatorRelease(targetFolder);
     if (!rel.ok)
@@ -2626,6 +3262,7 @@ bool DownloadEmulatorDllForFolder(const fs::path& targetFolder, std::string& mes
             if (markerTag != rel.tagName)
                 SaveEmulatorReleaseMarker(rel);
             message = "Emulator already installed (" + rel.tagName + ")";
+            if (progress) progress(100, "Emulator ready");
             return true;
         }
     }
@@ -2633,7 +3270,19 @@ bool DownloadEmulatorDllForFolder(const fs::path& targetFolder, std::string& mes
     std::string reqError;
     std::wstring host;
     std::wstring path;
-    if (!SplitHttpsUrl(rel.dllUrl, host, path) || !WinHttpHttpsRequest(L"GET", host, path, {}, nullptr, dll, reqError))
+    if (!SplitHttpsUrl(rel.dllUrl, host, path))
+    {
+        error = "Could not download emulator DLL";
+        return false;
+    }
+    if (progress) progress(10, "Downloading emulator DLL...");
+    auto onBytes = [&](uint64_t received, uint64_t total) {
+        if (!progress)
+            return;
+        const int percent = total > 0 ? 10 + static_cast<int>((std::min<uint64_t>(received, total) * 80) / total) : 50;
+        progress(percent, "Downloading emulator DLL...");
+    };
+    if (!WinHttpHttpsRequest(L"GET", host, path, {}, nullptr, dll, reqError, onBytes))
     {
         error = reqError.empty() ? "Could not download emulator DLL" : reqError;
         return false;
@@ -2643,6 +3292,7 @@ bool DownloadEmulatorDllForFolder(const fs::path& targetFolder, std::string& mes
         error = "Downloaded emulator DLL is invalid";
         return false;
     }
+    if (progress) progress(92, "Verifying emulator DLL...");
     if (!rel.sumsUrl.empty())
     {
         std::string sums;
@@ -2674,6 +3324,7 @@ bool DownloadEmulatorDllForFolder(const fs::path& targetFolder, std::string& mes
             }
         }
     }
+    if (progress) progress(96, "Installing emulator DLL...");
     if (!OrionUI::FindRobloxProcesses().empty())
     {
         error = "Roblox is already running. Close Roblox completely, then install the emulator again.";
@@ -2708,6 +3359,7 @@ bool DownloadEmulatorDllForFolder(const fs::path& targetFolder, std::string& mes
     }
     SaveEmulatorReleaseMarker(rel);
     message = "Installed emulator " + rel.tagName;
+    if (progress) progress(100, "Emulator installed");
     return true;
 }
 
@@ -3089,6 +3741,759 @@ bool EmulatorReadyForAttach()
     return !OrionModulePath().empty();
 }
 
+// ---------------------------------------------------------------------------
+// Roblox Player reinstall (latest Windows version from WEAO)
+// ---------------------------------------------------------------------------
+std::string Md5HexString(const void* data, size_t size)
+{
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    DWORD hashLen = 0;
+    DWORD cbData = 0;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_MD5_ALGORITHM, nullptr, 0) != 0)
+        return {};
+    std::string result;
+    if (BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashLen), sizeof(hashLen), &cbData, 0) == 0 &&
+        hashLen == 16 && BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0)
+    {
+        if (BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<void*>(data)), static_cast<ULONG>(size), 0) == 0)
+        {
+            std::array<unsigned char, 16> digest{};
+            if (BCryptFinishHash(hash, digest.data(), hashLen, 0) == 0)
+            {
+                static constexpr char kHex[] = "0123456789abcdef";
+                result.reserve(32);
+                for (unsigned char b : digest)
+                {
+                    result.push_back(kHex[(b >> 4) & 0xF]);
+                    result.push_back(kHex[b & 0xF]);
+                }
+            }
+        }
+        BCryptDestroyHash(hash);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return result;
+}
+
+std::string FileVersionString(const fs::path& path)
+{
+    DWORD dummy = 0;
+    const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (!size)
+        return {};
+    std::vector<BYTE> data(size);
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data()))
+        return {};
+    VS_FIXEDFILEINFO* info = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &len) || !info)
+        return {};
+    std::ostringstream oss;
+    oss << HIWORD(info->dwFileVersionMS) << '.' << LOWORD(info->dwFileVersionMS) << '.'
+        << HIWORD(info->dwFileVersionLS) << '.' << LOWORD(info->dwFileVersionLS);
+    return oss.str();
+}
+
+bool IsRobloxVersionFolderName(const std::string& value)
+{
+    const std::string prefix = "version-";
+    if (value.size() <= prefix.size() || value.size() > 80 || value.compare(0, prefix.size(), prefix) != 0)
+        return false;
+    for (size_t i = prefix.size(); i < value.size(); ++i)
+    {
+        const char c = value[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    return true;
+}
+
+struct RobloxVersionInfo
+{
+    bool ok = false;
+    std::string versionFolder;
+    std::string displayVersion;
+    std::string source;
+    std::string error;
+};
+
+std::string ExtractRobloxVersionFolderFromInput(const std::string& raw)
+{
+    const std::string trimmed = TrimAsciiCopy(raw);
+    if (trimmed.empty() || trimmed.size() > 512)
+        return {};
+    const std::string lower = LowerAsciiCopy(trimmed);
+    std::string candidate;
+    const size_t pos = lower.find("version-");
+    if (pos != std::string::npos)
+    {
+        const size_t start = pos + 8;
+        size_t end = start;
+        while (end < lower.size() &&
+               ((lower[end] >= '0' && lower[end] <= '9') || (lower[end] >= 'a' && lower[end] <= 'f')))
+            ++end;
+        if (end - start >= 8 && end - start <= 64)
+            candidate = "version-" + lower.substr(start, end - start);
+    }
+    else
+    {
+        bool allHex = trimmed.size() >= 8 && trimmed.size() <= 64;
+        for (const char c : trimmed)
+        {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            {
+                allHex = false;
+                break;
+            }
+        }
+        if (allHex)
+            candidate = "version-" + LowerAsciiCopy(trimmed);
+    }
+    return IsRobloxVersionFolderName(candidate) ? candidate : std::string();
+}
+
+bool FetchWeaoVersionByNumber(const std::string& number, RobloxVersionInfo& out)
+{
+    static const wchar_t* const kPaths[] = {L"/api/versions/current", L"/api/versions/future", L"/api/versions/past"};
+    const std::string wanted = TrimAsciiCopy(number);
+    if (wanted.empty())
+        return false;
+    const wchar_t* headers = L"User-Agent: WEAO-3PService\r\nAccept: application/json\r\n";
+    for (const wchar_t* apiPath : kPaths)
+    {
+        std::string body;
+        std::string error;
+        if (!WinHttpHttpsRequest(L"GET", L"weao.xyz", apiPath, {}, headers, body, error))
+            continue;
+        const json parsed = json::parse(body, nullptr, false);
+        if (parsed.is_discarded() || !parsed.is_object())
+            continue;
+        const std::string folder = parsed.value("Windows", std::string{});
+        if (!IsRobloxVersionFolderName(folder))
+            continue;
+        std::string display;
+        if (parsed.contains("WindowsResponse") && parsed["WindowsResponse"].is_object())
+            display = parsed["WindowsResponse"].value("version", std::string{});
+        if (display == wanted || folder == wanted)
+        {
+            out.ok = true;
+            out.versionFolder = folder;
+            out.displayVersion = display;
+            out.source = "WEAO";
+            return true;
+        }
+    }
+    return false;
+}
+
+RobloxVersionInfo FetchLatestRobloxVersion()
+{
+    RobloxVersionInfo info;
+    std::string body;
+    std::string error;
+    // WEAO requires the WEAO-3PService user-agent.
+    const wchar_t* weaoHeaders = L"User-Agent: WEAO-3PService\r\nAccept: application/json\r\n";
+    if (WinHttpHttpsRequest(L"GET", L"weao.xyz", L"/api/versions/current", {}, weaoHeaders, body, error))
+    {
+        const json parsed = json::parse(body, nullptr, false);
+        if (!parsed.is_discarded() && parsed.is_object())
+        {
+            const std::string version = parsed.value("Windows", std::string{});
+            if (IsRobloxVersionFolderName(version))
+            {
+                info.ok = true;
+                info.versionFolder = version;
+                info.source = "WEAO";
+                if (parsed.contains("WindowsResponse") && parsed["WindowsResponse"].is_object())
+                    info.displayVersion = parsed["WindowsResponse"].value("version", std::string{});
+                return info;
+            }
+            error = "WEAO returned an unexpected Roblox version";
+        }
+        else
+            error = "Invalid WEAO response";
+    }
+    const std::string weaoError = error.empty() ? "Could not reach WEAO" : error;
+    // Fallback to Roblox's own deployment endpoint if WEAO is unavailable.
+    body.clear();
+    error.clear();
+    if (WinHttpHttpsRequest(L"GET", L"clientsettingscdn.roblox.com", L"/v2/client-version/WindowsPlayer/channel/LIVE", {},
+                            nullptr, body, error))
+    {
+        const json parsed = json::parse(body, nullptr, false);
+        if (!parsed.is_discarded() && parsed.is_object())
+        {
+            const std::string version = parsed.value("clientVersionUpload", std::string{});
+            if (IsRobloxVersionFolderName(version))
+            {
+                info.ok = true;
+                info.versionFolder = version;
+                info.displayVersion = parsed.value("version", std::string{});
+                info.source = "Roblox";
+                return info;
+            }
+        }
+    }
+    info.error = weaoError;
+    return info;
+}
+
+// Resolves the Home "Install version" input: empty = latest from WEAO,
+// "version-<hash>" / bare hash / Roblox download URL = that exact build,
+// dotted version number = looked up in WEAO current/future/past.
+RobloxVersionInfo ResolveRobloxVersionInput(const std::string& raw, std::string& error)
+{
+    const std::string trimmed = TrimAsciiCopy(raw);
+    if (trimmed.empty())
+    {
+        RobloxVersionInfo latest = FetchLatestRobloxVersion();
+        if (!latest.ok)
+            error = latest.error.empty() ? "Could not fetch the latest Roblox version" : latest.error;
+        return latest;
+    }
+    const std::string folder = ExtractRobloxVersionFolderFromInput(trimmed);
+    if (!folder.empty())
+    {
+        RobloxVersionInfo info;
+        info.ok = true;
+        info.versionFolder = folder;
+        info.source = "Manual";
+        // Enrich the display version when WEAO currently tracks this build.
+        static const wchar_t* const kPaths[] = {L"/api/versions/current", L"/api/versions/future", L"/api/versions/past"};
+        const wchar_t* headers = L"User-Agent: WEAO-3PService\r\nAccept: application/json\r\n";
+        for (const wchar_t* apiPath : kPaths)
+        {
+            std::string body;
+            std::string reqError;
+            if (!WinHttpHttpsRequest(L"GET", L"weao.xyz", apiPath, {}, headers, body, reqError))
+                continue;
+            const json parsed = json::parse(body, nullptr, false);
+            if (parsed.is_discarded() || !parsed.is_object())
+                continue;
+            if (parsed.value("Windows", std::string{}) != folder)
+                continue;
+            if (parsed.contains("WindowsResponse") && parsed["WindowsResponse"].is_object())
+                info.displayVersion = parsed["WindowsResponse"].value("version", std::string{});
+            info.source = "WEAO";
+            break;
+        }
+        return info;
+    }
+    if (trimmed.find_first_of("0123456789") == 0)
+    {
+        RobloxVersionInfo info;
+        if (FetchWeaoVersionByNumber(trimmed, info))
+            return info;
+        error = "Roblox version '" + trimmed + "' was not found on WEAO. Enter the version hash (version-xxxxxxxxxxxxxxxx).";
+        return RobloxVersionInfo{};
+    }
+    error = "Invalid Roblox version. Use a version hash like version-c1f9d027352b4852 or a version number like 0.751.0.7511602.";
+    return RobloxVersionInfo{};
+}
+
+struct RobloxPackageInfo
+{
+    std::string name;
+    std::string md5;
+    uint64_t size = 0;
+};
+
+std::vector<RobloxPackageInfo> ParseRobloxPackageManifest(const std::string& text)
+{
+    std::vector<std::string> lines;
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line))
+    {
+        while (!line.empty() &&
+               (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t'))
+            line.pop_back();
+        if (!line.empty())
+            lines.push_back(line);
+    }
+    size_t start = 0;
+    if (!lines.empty() && lines[0] == "v0")
+        start = 1;
+    std::vector<RobloxPackageInfo> out;
+    for (size_t i = start; i + 3 < lines.size(); i += 4)
+    {
+        RobloxPackageInfo pkg;
+        pkg.name = lines[i];
+        pkg.md5 = LowerAsciiCopy(lines[i + 1]);
+        try
+        {
+            pkg.size = std::stoull(lines[i + 2]);
+        }
+        catch (...)
+        {
+            pkg.size = 0;
+        }
+        bool safe = !pkg.name.empty() && pkg.name.size() < 120;
+        for (const char c : pkg.name)
+        {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                  c == '_' || c == '-'))
+            {
+                safe = false;
+                break;
+            }
+        }
+        if (safe)
+            out.push_back(std::move(pkg));
+    }
+    return out;
+}
+
+std::wstring RobloxPackageTargetDir(const std::string& packageName)
+{
+    static const std::unordered_map<std::string, std::wstring> kMap = {
+        {"RobloxApp.zip", L""},
+        {"Libraries.zip", L""},
+        {"redist.zip", L""},
+        {"shaders.zip", L"shaders"},
+        {"ssl.zip", L"ssl"},
+        {"WebView2.zip", L""},
+        {"WebView2RuntimeInstaller.zip", L"WebView2RuntimeInstaller"},
+        {"content-avatar.zip", L"content\\avatar"},
+        {"content-configs.zip", L"content\\configs"},
+        {"content-fonts.zip", L"content\\fonts"},
+        {"content-models.zip", L"content\\models"},
+        {"content-sky.zip", L"content\\sky"},
+        {"content-sounds.zip", L"content\\sounds"},
+        {"content-textures2.zip", L"content\\textures"},
+        {"content-textures3.zip", L"PlatformContent\\pc\\textures"},
+        {"content-terrain.zip", L"PlatformContent\\pc\\terrain"},
+        {"content-platform-fonts.zip", L"PlatformContent\\pc\\fonts"},
+        {"content-platform-dictionaries.zip", L"PlatformContent\\pc\\shared_compression_dictionaries"},
+        {"extracontent-places.zip", L"ExtraContent\\places"},
+        {"extracontent-luapackages.zip", L"ExtraContent\\LuaPackages"},
+        {"extracontent-translations.zip", L"ExtraContent\\translations"},
+        {"extracontent-models.zip", L"ExtraContent\\models"},
+        {"extracontent-textures.zip", L"ExtraContent\\textures"},
+    };
+    const auto it = kMap.find(packageName);
+    return it == kMap.end() ? std::wstring() : it->second;
+}
+
+std::wstring SystemToolPath(const wchar_t* name)
+{
+    wchar_t sys[MAX_PATH]{};
+    const UINT len = GetSystemDirectoryW(sys, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH)
+        return {};
+    fs::path path(sys);
+    path /= name;
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec))
+        return {};
+    return path.wstring();
+}
+
+bool RunProcessAndWaitHidden(const std::wstring& exe, const std::wstring& args, const fs::path& cwd,
+                             DWORD timeoutMs, DWORD& exitCode, std::string& error)
+{
+    exitCode = 1;
+    if (exe.empty())
+    {
+        error = "Executable path is empty";
+        return false;
+    }
+    std::wstring cmd = L"\"" + exe + L"\"";
+    if (!args.empty())
+        cmd += L" " + args;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
+    mutableCmd.push_back(L'\0');
+    const std::wstring cwdStr = cwd.empty() ? std::wstring() : cwd.wstring();
+    const BOOL ok = CreateProcessW(exe.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                                   cwdStr.empty() ? nullptr : cwdStr.c_str(), &si, &pi);
+    if (!ok)
+    {
+        error = "Could not start " + WideToUtf8(fs::path(exe).filename().wstring()) + " (error " +
+                std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    const DWORD wait = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (wait == WAIT_TIMEOUT)
+    {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        error = "Process timed out";
+        return false;
+    }
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool MovePathForce(const fs::path& from, const fs::path& to, std::error_code& ec)
+{
+    fs::rename(from, to, ec);
+    if (!ec)
+        return true;
+    std::error_code copyEc;
+    fs::copy(from, to, fs::copy_options::recursive, copyEc);
+    if (copyEc)
+    {
+        ec = copyEc;
+        return false;
+    }
+    std::error_code rmEc;
+    fs::remove_all(from, rmEc);
+    ec.clear();
+    return true;
+}
+
+struct RobloxReinstallResult
+{
+    bool ok = false;
+    std::string message;
+    std::string error;
+    std::string warning;
+    std::string versionFolder;
+    std::string displayVersion;
+    std::string source;
+};
+
+RobloxReinstallResult InstallRobloxVersion(
+    const std::string& requestedVersion,
+    const std::function<void(const std::string&, const std::string&, int)>& progress)
+{
+    RobloxReinstallResult result;
+    progress("check", TrimAsciiCopy(requestedVersion).empty() ? "Checking the latest Roblox version (WEAO)..."
+                                                               : "Resolving Roblox version...",
+             2);
+    std::string resolveError;
+    const RobloxVersionInfo info = ResolveRobloxVersionInput(requestedVersion, resolveError);
+    if (!info.ok)
+    {
+        result.error = resolveError.empty() ? "Could not resolve the Roblox version" : resolveError;
+        return result;
+    }
+    result.versionFolder = info.versionFolder;
+    result.displayVersion = info.displayVersion;
+    result.source = info.source;
+    if (!OrionUI::FindRobloxProcesses().empty())
+    {
+        result.error = "Close Roblox completely before installing a Roblox version";
+        return result;
+    }
+
+    const std::string initialDisplay = info.displayVersion.empty() ? info.versionFolder : ("v" + info.displayVersion);
+    std::error_code ec;
+    const fs::path versionsRoot = LocalAppData() / L"Roblox" / L"Versions";
+    fs::create_directories(versionsRoot, ec);
+    const fs::path target = versionsRoot / Utf8ToWide(info.versionFolder);
+    const fs::path workDir = LocalAppData() / L"Orion" / L"cache" / (L"roblox-reinstall-" + Utf8ToWide(info.versionFolder));
+    const fs::path stage = workDir / L"stage";
+    fs::remove_all(workDir, ec);
+    fs::create_directories(stage, ec);
+    if (ec)
+    {
+        result.error = "Could not create the Roblox install staging folder";
+        return result;
+    }
+
+    progress("manifest", "Fetching Roblox " + initialDisplay + " package list...", 5);
+    std::string manifest;
+    std::string reqError;
+    if (!WinHttpHttpsRequest(L"GET", L"setup.rbxcdn.com",
+                             Utf8ToWide("/" + info.versionFolder + "-rbxPkgManifest.txt"), {}, nullptr, manifest,
+                             reqError))
+    {
+        result.error = "Roblox version " + info.versionFolder + " was not found on setup.rbxcdn.com (" + reqError + ")";
+        return result;
+    }
+    std::vector<RobloxPackageInfo> zips;
+    for (auto& pkg : ParseRobloxPackageManifest(manifest))
+    {
+        if (pkg.name.size() >= 4 && _stricmp(pkg.name.c_str() + pkg.name.size() - 4, ".zip") == 0)
+            zips.push_back(std::move(pkg));
+    }
+    if (zips.empty())
+    {
+        result.error = "The Roblox package list was empty";
+        return result;
+    }
+
+    const std::wstring tarExe = SystemToolPath(L"tar.exe");
+    if (tarExe.empty())
+    {
+        result.error = "Windows tar.exe was not found; cannot extract Roblox packages";
+        return result;
+    }
+
+    const int total = static_cast<int>(zips.size());
+    for (int i = 0; i < total; ++i)
+    {
+        const RobloxPackageInfo& pkg = zips[static_cast<size_t>(i)];
+        const int dlPercent = 5 + (i * 70) / std::max(1, total);
+        progress("download", "Downloading " + pkg.name + " (" + std::to_string(i + 1) + "/" + std::to_string(total) + ")...",
+                 dlPercent);
+        std::string data;
+        std::string err;
+        if (!WinHttpHttpsRequest(L"GET", L"setup.rbxcdn.com",
+                                 Utf8ToWide("/" + info.versionFolder + "-" + pkg.name), {}, nullptr, data, err))
+        {
+            result.error = "Could not download " + pkg.name + ": " + err;
+            return result;
+        }
+        if (pkg.size > 0 && data.size() != pkg.size)
+        {
+            result.error = "Download size mismatch for " + pkg.name;
+            return result;
+        }
+        if (!pkg.md5.empty() && Md5HexString(data.data(), data.size()) != pkg.md5)
+        {
+            result.error = "Checksum mismatch for " + pkg.name;
+            return result;
+        }
+        const fs::path zipPath = workDir / Utf8ToWide(pkg.name);
+        if (!WriteFileBytes(zipPath, data.data(), data.size()))
+        {
+            result.error = "Could not write " + pkg.name + " to disk";
+            return result;
+        }
+        data.clear();
+        data.shrink_to_fit();
+
+        const std::wstring targetSub = RobloxPackageTargetDir(pkg.name);
+        const fs::path extractDir = targetSub.empty() ? stage : (stage / fs::path(targetSub));
+        fs::create_directories(extractDir, ec);
+        const int exPercent = 5 + ((i + 1) * 70) / std::max(1, total);
+        progress("extract", "Extracting " + pkg.name + "...", exPercent);
+        DWORD exitCode = 0;
+        std::string runError;
+        const std::wstring args =
+            L"-xf \"" + zipPath.wstring() + L"\" -C \"" + extractDir.wstring() + L"\"";
+        if (!RunProcessAndWaitHidden(tarExe, args, workDir, 180000, exitCode, runError) || exitCode != 0)
+        {
+            result.error = "Could not extract " + pkg.name +
+                           (runError.empty() ? " (tar exit code " + std::to_string(exitCode) + ")" : ": " + runError);
+            return result;
+        }
+        fs::remove(zipPath, ec);
+    }
+
+    progress("installer", "Downloading RobloxPlayerInstaller.exe...", 84);
+    {
+        std::string installerBytes;
+        std::string err;
+        if (WinHttpHttpsRequest(L"GET", L"setup.rbxcdn.com",
+                                Utf8ToWide("/" + info.versionFolder + "-RobloxPlayerInstaller.exe"), {}, nullptr,
+                                installerBytes, err) &&
+            installerBytes.size() > 1024 * 1024)
+        {
+            if (!WriteFileBytes(stage / L"RobloxPlayerInstaller.exe", installerBytes.data(), installerBytes.size()))
+                result.warning = "RobloxPlayerInstaller.exe could not be saved";
+        }
+        else
+        {
+            result.warning = "Roblox installed without RobloxPlayerInstaller.exe";
+        }
+    }
+
+    if (!fs::is_regular_file(stage / L"AppSettings.xml", ec))
+    {
+        WriteFileText(stage / L"AppSettings.xml",
+                      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Settings>\r\n\t<ContentFolder>content</ContentFolder>\r\n\t<BaseUrl>http://www.roblox.com</BaseUrl>\r\n</Settings>\r\n");
+    }
+    if (!fs::is_regular_file(stage / L"RobloxPlayerBeta.exe", ec) ||
+        !fs::is_regular_file(stage / L"RobloxPlayerBeta.dll", ec))
+    {
+        result.error = "Downloaded Roblox files are incomplete";
+        fs::remove_all(workDir, ec);
+        return result;
+    }
+    if (result.displayVersion.empty())
+    {
+        const std::string exeVersion = FileVersionString(stage / L"RobloxPlayerBeta.exe");
+        if (!exeVersion.empty())
+            result.displayVersion = exeVersion;
+    }
+    const std::string display =
+        result.displayVersion.empty() ? info.versionFolder : ("v" + result.displayVersion);
+    // Make the freshly installed client the newest one so FindRobloxPlayerExecutable
+    // / FindRobloxInstallTargetFolder pick it over other installed versions.
+    if (fs::is_regular_file(stage / L"RobloxPlayerBeta.exe", ec))
+        fs::last_write_time(stage / L"RobloxPlayerBeta.exe", fs::file_time_type::clock::now(), ec);
+
+    // Carry over everything that is not part of a stock Roblox install from the
+    // existing version folder: Orion workspace/scripts, tabs, saveinstance,
+    // Logs.log, emu.ini, etc.
+    if (fs::is_directory(target, ec))
+    {
+        progress("preserve", "Keeping workspace, scripts and Orion settings...", 89);
+        for (const auto& entry : fs::directory_iterator(target, ec))
+        {
+            if (ec)
+                break;
+            const fs::path dest = stage / entry.path().filename();
+            std::error_code existsEc;
+            if (fs::exists(dest, existsEc))
+                continue;
+            std::error_code copyEc;
+            fs::copy(entry.path(), dest, fs::copy_options::recursive, copyEc);
+            if (copyEc)
+            {
+                result.error = "Could not keep existing " + WideToUtf8(entry.path().filename().wstring()) +
+                               " before reinstalling Roblox";
+                fs::remove_all(workDir, ec);
+                return result;
+            }
+        }
+    }
+
+    progress("swap", "Installing Roblox " + display + " files...", 93);
+    const fs::path backup = versionsRoot / (L"_orion_roblox_backup_" + Utf8ToWide(info.versionFolder));
+    fs::remove_all(backup, ec);
+    const bool hadOldTarget = fs::exists(target, ec);
+    if (hadOldTarget)
+    {
+        std::error_code renameEc;
+        fs::rename(target, backup, renameEc);
+        if (renameEc)
+        {
+            result.error = "Could not replace the Roblox version folder (close Roblox and try again)";
+            fs::remove_all(workDir, ec);
+            return result;
+        }
+    }
+    std::error_code moveEc;
+    if (!MovePathForce(stage, target, moveEc))
+    {
+        std::error_code restoreEc;
+        if (hadOldTarget)
+            fs::rename(backup, target, restoreEc);
+        result.error = "Could not place the new Roblox files (close Roblox and try again)";
+        fs::remove_all(workDir, ec);
+        return result;
+    }
+    fs::remove_all(backup, ec);
+    fs::remove_all(workDir, ec);
+
+    // Make the just-installed version the active Orion/Roblox target even when
+    // another version folder exists alongside it.
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_emulatorMutex);
+        SaveEmulatorFolderOverride(target.wstring());
+    }
+
+    // Installing/reinstalling the Roblox client only touches the stock Roblox
+    // files. Orion's Module.dll and emulator DLL are never installed here.
+    result.ok = true;
+    result.message = "Roblox " + display + (hadOldTarget ? " reinstalled" : " installed");
+    progress("done", result.message, 100);
+    return result;
+}
+
+json BuildRobloxVersionCatalog()
+{
+    json entries = json::array();
+    std::unordered_map<std::string, size_t> index;
+    auto addEntry = [&](const std::string& folder, const std::string& version, const std::string& date,
+                        const std::string& tag, const std::string& source, bool installed) {
+        if (!IsRobloxVersionFolderName(folder))
+            return;
+        auto it = index.find(folder);
+        if (it != index.end())
+        {
+            if (installed)
+                entries[it->second]["installed"] = true;
+            if (entries[it->second].value("version", std::string{}).empty() && !version.empty())
+                entries[it->second]["version"] = version;
+            return;
+        }
+        json entry{{"folder", folder}, {"version", version}, {"date", date}, {"tag", tag},
+                   {"source", source}, {"installed", installed}, {"active", false}};
+        index[folder] = entries.size();
+        entries.push_back(std::move(entry));
+    };
+
+    struct WeaoApi
+    {
+        const wchar_t* path;
+        const char* tag;
+    };
+    static const WeaoApi kApis[] = {
+        {L"/api/versions/current", "Latest"},
+        {L"/api/versions/future", "Future"},
+        {L"/api/versions/past", "Past"},
+    };
+    const wchar_t* headers = L"User-Agent: WEAO-3PService\r\nAccept: application/json\r\n";
+    bool gotWeao = false;
+    for (const auto& api : kApis)
+    {
+        std::string body;
+        std::string error;
+        if (!WinHttpHttpsRequest(L"GET", L"weao.xyz", api.path, {}, headers, body, error))
+            continue;
+        const json parsed = json::parse(body, nullptr, false);
+        if (parsed.is_discarded() || !parsed.is_object())
+            continue;
+        const std::string folder = parsed.value("Windows", std::string{});
+        if (!IsRobloxVersionFolderName(folder))
+            continue;
+        std::string display;
+        if (parsed.contains("WindowsResponse") && parsed["WindowsResponse"].is_object())
+            display = parsed["WindowsResponse"].value("version", std::string{});
+        const std::string date = parsed.value("WindowsDate", std::string{});
+        addEntry(folder, display, date, api.tag, "WEAO", false);
+        gotWeao = true;
+    }
+    if (!gotWeao)
+    {
+        const RobloxVersionInfo latest = FetchLatestRobloxVersion();
+        if (latest.ok)
+            addEntry(latest.versionFolder, latest.displayVersion, "", "Latest",
+                     latest.source.empty() ? "Roblox" : latest.source, false);
+    }
+
+    // Installed builds in the main Roblox folder (%LOCALAPPDATA%\Roblox\Versions).
+    std::error_code ec;
+    const fs::path versionsRoot = LocalAppData() / L"Roblox" / L"Versions";
+    if (fs::is_directory(versionsRoot, ec))
+    {
+        for (const auto& dir : fs::directory_iterator(versionsRoot, ec))
+        {
+            if (ec)
+                break;
+            std::error_code dirEc;
+            if (!dir.is_directory(dirEc))
+                continue;
+            const std::string folder = WideToUtf8(dir.path().filename().wstring());
+            if (!IsRobloxVersionFolderName(folder))
+                continue;
+            const fs::path exe = dir.path() / L"RobloxPlayerBeta.exe";
+            std::error_code exeEc;
+            if (!fs::is_regular_file(exe, exeEc))
+                continue;
+            addEntry(folder, FileVersionString(exe), "", "Installed", "Local", true);
+        }
+    }
+
+    const fs::path activeFolder = FindRobloxInstallTargetFolder();
+    const std::string activeName = activeFolder.empty() ? std::string() : WideToUtf8(activeFolder.filename().wstring());
+    std::string latestFolder;
+    for (auto& entry : entries)
+    {
+        const std::string folder = entry.value("folder", std::string{});
+        if (entry.value("tag", std::string{}) == "Latest" && latestFolder.empty())
+            latestFolder = folder;
+        if (!activeName.empty() && folder == activeName)
+            entry["active"] = true;
+    }
+    return json{{"entries", entries},
+                {"latestFolder", latestFolder},
+                {"activeFolder", activeName},
+                {"versionsRoot", WideToUtf8(versionsRoot.wstring())}};
+}
+
 json BuildEmulatorHostJson()
 {
     std::lock_guard<std::recursive_mutex> lock(g_emulatorMutex);
@@ -3119,6 +4524,10 @@ json BuildEmulatorHostJson()
     out["folder"] = g_emulatorFolder.empty() ? std::string() : WideToUtf8(g_emulatorFolder.wstring());
     out["iniPath"] = g_emulatorIniPath.empty() ? std::string() : WideToUtf8(g_emulatorIniPath.wstring());
     out["modulePath"] = g_emulatorModulePath.empty() ? std::string() : WideToUtf8(g_emulatorModulePath.wstring());
+    std::string robloxVersion;
+    if (!g_emuInstall.folder.empty())
+        robloxVersion = FileVersionString(g_emuInstall.folder / L"RobloxPlayerBeta.exe");
+    out["robloxVersion"] = robloxVersion;
     return out;
 }
 
@@ -3490,9 +4899,17 @@ void HandleWebMessage(const std::string& raw)
     {
         const int id = msg.value("id", 0);
         std::thread([id]() {
+            auto progress = [](int percent, const std::string& stageText) {
+                PostEventFromAnyThread(json{{"type", "moduleUpdate"},
+                                            {"action", "progress"},
+                                            {"ok", true},
+                                            {"percent", percent},
+                                            {"stage", stageText},
+                                            {"message", stageText}});
+            };
             std::string message;
             std::string error;
-            const bool ok = InstallModuleUpdate(message, error);
+            const bool ok = InstallModuleUpdate(message, error, progress);
             ModuleReleaseInfo info;
             {
                 std::lock_guard<std::mutex> lock(g_moduleReleaseMutex);
@@ -3533,13 +4950,20 @@ void HandleWebMessage(const std::string& raw)
     {
         const int id = msg.value("id", 0);
         std::thread([id]() {
+            auto progress = [](int percent, const std::string& stageText) {
+                PostEventFromAnyThread(json{{"type", "emulatorUpdate"},
+                                            {"action", "progress"},
+                                            {"percent", percent},
+                                            {"stage", stageText},
+                                            {"message", stageText}});
+            };
             std::string message;
             std::string error;
             bool ok = false;
             const fs::path target = FindRobloxInstallTargetFolder();
             if (target.empty())
                 error = "Roblox installation was not found";
-            else if (DownloadEmulatorDllForFolder(target, message, error, true))
+            else if (DownloadEmulatorDllForFolder(target, message, error, true, progress))
             {
                 std::lock_guard<std::recursive_mutex> lock(g_emulatorMutex);
                 // Force a fresh install pass so the updated sidecar DLL is deployed.
@@ -3595,11 +5019,78 @@ void HandleWebMessage(const std::string& raw)
         out["ok"] = true;
         PostJsonToWeb(out);
     }
+    else if (type == "roblox:versions")
+    {
+        const int id = msg.value("id", 0);
+        std::thread([id]() {
+            json out = BuildRobloxVersionCatalog();
+            out["type"] = "robloxVersions";
+            out["id"] = id;
+            out["ok"] = true;
+            PostEventFromAnyThread(out);
+        }).detach();
+    }
+    else if (type == "roblox:reinstall")
+    {
+        const int id = msg.value("id", 0);
+        const std::string requestedVersion = msg.value("version", std::string{});
+        static std::atomic<bool> busy{false};
+        if (busy.exchange(true))
+        {
+            PostJsonToWeb(json{{"type", "robloxReinstall"},
+                               {"id", id},
+                               {"action", "install"},
+                               {"ok", false},
+                               {"error", "A Roblox install is already in progress"},
+                               {"message", "A Roblox install is already in progress"},
+                               {"warning", ""}});
+        }
+        else
+        {
+            std::thread([id, requestedVersion]() {
+                auto progress = [](const std::string& stage, const std::string& message, int percent) {
+                    PostEventFromAnyThread(json{{"type", "robloxReinstall"},
+                                                {"action", "progress"},
+                                                {"stage", stage},
+                                                {"message", message},
+                                                {"percent", percent}});
+                };
+                RobloxReinstallResult res;
+                try
+                {
+                    res = InstallRobloxVersion(requestedVersion, progress);
+                }
+                catch (...)
+                {
+                    res.ok = false;
+                    res.error = "Roblox install failed unexpectedly";
+                }
+                busy.store(false);
+                PostEventFromAnyThread(json{{"type", "robloxReinstall"},
+                                            {"id", id},
+                                            {"action", "install"},
+                                            {"ok", res.ok},
+                                            {"error", res.error},
+                                            {"message", res.ok ? res.message : res.error},
+                                            {"warning", res.warning},
+                                            {"versionFolder", res.versionFolder},
+                                            {"displayVersion", res.displayVersion},
+                                            {"source", res.source}});
+            }).detach();
+        }
+    }
     else if (type == "emulator:install")
     {
         const int id = msg.value("id", 0);
         const std::string requestedFolder = msg.value("folder", std::string{});
         std::thread([id, requestedFolder]() {
+            auto progress = [](int percent, const std::string& stageText) {
+                PostEventFromAnyThread(json{{"type", "emulatorUpdate"},
+                                            {"action", "progress"},
+                                            {"percent", percent},
+                                            {"stage", stageText},
+                                            {"message", stageText}});
+            };
             std::string folderError;
             std::string downloadMessage;
             if (!requestedFolder.empty())
@@ -3610,7 +5101,7 @@ void HandleWebMessage(const std::string& raw)
                 {
                     SaveEmulatorFolderOverride(pickedPath.wstring());
                     std::string dlError;
-                    if (!DownloadEmulatorDllForFolder(pickedPath, downloadMessage, dlError))
+                    if (!DownloadEmulatorDllForFolder(pickedPath, downloadMessage, dlError, false, progress))
                         folderError = dlError;
                 }
                 else
@@ -3626,7 +5117,7 @@ void HandleWebMessage(const std::string& raw)
                 else
                 {
                     std::string dlError;
-                    if (!DownloadEmulatorDllForFolder(target, downloadMessage, dlError))
+                    if (!DownloadEmulatorDllForFolder(target, downloadMessage, dlError, false, progress))
                         folderError = dlError;
                 }
             }
@@ -4004,17 +5495,51 @@ void HandleWebMessage(const std::string& raw)
                 if (value.is_string())
                     ids.push_back(value.get<std::string>());
         }
-        std::thread([id, ids]() {
+        uint64_t placeId = 0;
+        if (msg.contains("placeId") && msg["placeId"].is_number())
+        {
+            const double parsed = msg["placeId"].get<double>();
+            if (parsed > 0)
+                placeId = static_cast<uint64_t>(parsed);
+        }
+        const std::string jobId = msg.value("jobId", std::string{});
+        std::thread([id, ids, placeId, jobId]() {
             std::vector<std::string> launched;
+            std::vector<std::string> failed;
             std::string error;
-            const bool ok = LaunchSavedAccounts(ids, launched, error);
+            const bool ok = LaunchSavedAccounts(ids, placeId, jobId, launched, failed, error);
             PostEventFromAnyThread(json{{"type", "accountOp"},
                                         {"id", id},
                                         {"op", "launch"},
                                         {"ok", ok},
                                         {"error", error},
                                         {"launched", launched},
+                                        {"failed", failed},
                                         {"accounts", LoadSavedAccounts()}});
+        }).detach();
+    }
+    else if (type == "emulator:launch-game")
+    {
+        const int id = msg.value("id", 0);
+        const std::string accountId = msg.value("accountId", std::string{});
+        uint64_t placeId = 0;
+        if (msg.contains("placeId") && msg["placeId"].is_number())
+        {
+            const double parsed = msg["placeId"].get<double>();
+            if (parsed > 0)
+                placeId = static_cast<uint64_t>(parsed);
+        }
+        const std::string jobId = msg.value("jobId", std::string{});
+        std::thread([id, accountId, placeId, jobId]() {
+            std::string launchedAs;
+            std::string error;
+            const bool ok = LaunchRobloxGame(accountId, placeId, jobId, launchedAs, error);
+            PostEventFromAnyThread(json{{"type", "gameLaunch"},
+                                        {"id", id},
+                                        {"ok", ok},
+                                        {"error", error},
+                                        {"launchedAs", launchedAs},
+                                        {"accounts", ok ? LoadSavedAccounts() : json::array()}});
         }).detach();
     }
     else if (type == "browser:fetch")
