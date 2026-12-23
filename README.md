@@ -16,7 +16,6 @@ Put these files in the same folder as `OrionUI.exe` (the full OrionSuite build c
 | File | Purpose |
 |---|---|
 | `Module.dll` | Orion module; deployed to `%LOCALAPPDATA%\Roblox\Versions\Orion\Module.dll` on startup |
-| `decompiler.exe` | Optional decompiler helper, deployed next to the module |
 | `RobloxPlayerBeta.dll` **or** `Emulator.dll` | Emulator DLL; auto-installed over `RobloxPlayerBeta.dll` in the active Roblox version folder |
 
 `OrionUI.exe` can be built and started without them, but it shows a warning (`Module required` / `Emulator required`) and keeps **Inject**/attach disabled until they are beside it.
@@ -32,7 +31,7 @@ OrionUI.exe  ──(WinHTTP JSON /bridge)──►  Module.dll bridge (127.0.0.1
 RobloxPlayerBeta.exe  ◄──(stealth / payload)──  Emulator (RobloxPlayerBeta.dll)
 ```
 
-- **Startup**: `OrionUI.exe` reads `Module.dll` + `decompiler.exe` from its own folder and copies them to `%LOCALAPPDATA%\Roblox\Versions\Orion` (`Orion2..Orion6` fallback if a file is locked). It extracts `WebView2Loader.dll` and WebUI assets to `%LOCALAPPDATA%\Orion`.
+- **Startup**: `OrionUI.exe` reads `Module.dll` from its own folder and copies it to `%LOCALAPPDATA%\Roblox\Versions\Orion` (`Orion2..Orion6` fallback if a file is locked). It extracts `WebView2Loader.dll` and WebUI assets to `%LOCALAPPDATA%\Orion`.
 - **Automatic emulator install**: the emulator DLL next to `OrionUI.exe` is installed/updated as `RobloxPlayerBeta.dll` in the active Roblox version folder. The stock DLL is backed up once to `%LOCALAPPDATA%\Orion\emulator-backup\<version>\RobloxPlayerBeta.dll`.
 - **`emu.ini`**: written next to the installed emulator DLL with an absolute `module_dll` path pointing at `Versions\Orion\Module.dll`. The emulator loads the module itself and calls `orion_emu_attach(api)`; the module starts its bridge and OrionUI connects automatically — no manual inject is needed.
 - **Attach guard**: attach/inject/bridge are only allowed while the installed emulator matches the emulator next to `OrionUI.exe`, `Module.dll` is present next to the UI, and installation is not blocked. If Roblox is already running and `RobloxPlayerBeta.dll` cannot be replaced, OrionUI warns, keeps **Inject** disabled and refuses to attach. Close Roblox completely, restart OrionUI, then launch Roblox again.
@@ -72,7 +71,7 @@ Output:
 
 ## Running
 
-1. Put `Module.dll`, `decompiler.exe`, and the emulator DLL (`RobloxPlayerBeta.dll` or `Emulator.dll`) next to `OrionUI.exe`.
+1. Put `Module.dll` and the emulator DLL (`RobloxPlayerBeta.dll` or `Emulator.dll`) next to `OrionUI.exe`.
 2. Make sure Roblox is **not running**.
 3. Start `OrionUI.exe`. It deploys the module and auto-installs the emulator into the active Roblox version folder.
 4. Launch Roblox normally. The emulator loads the module ~5 seconds after boot and the bridge starts; OrionUI connects automatically. No manual DLL copy, inject or `emu.ini` editing is required.
@@ -82,8 +81,8 @@ Output:
 
 | Path | Contents |
 |---|---|
-| `%LOCALAPPDATA%\Roblox\Versions\Orion\` | `Module.dll`, `decompiler.exe`, `Workspace/`, `Scripts/`, `autoexec/`, settings, `Logs.log` |
-| `%LOCALAPPDATA%\Roblox\Versions\Orion2..Orion6\` | Locked-file fallback copies of `Module.dll` / `decompiler.exe` |
+| `%LOCALAPPDATA%\Roblox\Versions\Orion\` | `Module.dll`, `Workspace/`, `Scripts/`, `autoexec/`, settings, `Logs.log` |
+| `%LOCALAPPDATA%\Roblox\Versions\Orion2..Orion6\` | Locked-file fallback copies of `Module.dll` |
 | `%LOCALAPPDATA%\Orion\bridge-<pid>.json` | Module bridge registration (port, bearer token, pid) |
 | `%LOCALAPPDATA%\Orion\accounts\` | Saved accounts (`<id>.json` + `<id>.dat` cookie copy) |
 | `%LOCALAPPDATA%\Orion\ui\` | Extracted WebUI assets for WebView2 |

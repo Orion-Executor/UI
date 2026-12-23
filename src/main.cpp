@@ -1810,7 +1810,7 @@ bool CopyFileIfDifferent(const fs::path& source, const fs::path& dest)
     return CopyFileBinary(source, dest);
 }
 
-// Deploys the side-by-side Module.dll (and optional decompiler.exe) from next
+// Deploys the side-by-side Module.dll from next
 // to OrionUI.exe into Versions\Orion (Orion2..Orion6 fallback when locked).
 fs::path ExtractOrionModuleFiles()
 {
@@ -1819,8 +1819,6 @@ fs::path ExtractOrionModuleFiles()
     const fs::path moduleSrc = uiDir / L"Module.dll";
     if (!fs::is_regular_file(moduleSrc, ec))
         return {};
-    const fs::path decompilerSrc = uiDir / L"decompiler.exe";
-    const bool hasDecompiler = fs::is_regular_file(decompilerSrc, ec);
     static const wchar_t* const kModuleFolders[] = {L"Orion", L"Orion2", L"Orion3", L"Orion4", L"Orion5", L"Orion6"};
     const fs::path versionsRoot = LocalAppData() / L"Roblox" / L"Versions";
     for (const wchar_t* folderName : kModuleFolders)
@@ -1830,8 +1828,6 @@ fs::path ExtractOrionModuleFiles()
         const fs::path candidate = folder / L"Module.dll";
         if (!CopyFileIfDifferent(moduleSrc, candidate))
             continue;
-        if (hasDecompiler)
-            CopyFileIfDifferent(decompilerSrc, folder / L"decompiler.exe");
         return candidate;
     }
     return {};
@@ -2563,7 +2559,7 @@ void HandleWebMessage(const std::string& raw)
                     message = g_emuInstall.message;
                 }
                 if (OrionModulePath().empty())
-                    message = "Module.dll was not found next to OrionUI.exe. Place Module.dll (and decompiler.exe) beside the UI, then restart.";
+                    message = "Module.dll was not found next to OrionUI.exe. Place Module.dll beside the UI, then restart.";
                 else if (message.empty() || message == "Emulator installed")
                     message = "Attach is blocked. Close Roblox, restart OrionUI and launch Roblox again.";
                 PostEventFromAnyThread(json{{"type", "injectResult"}, {"ok", false}, {"pid", pid}, {"message", message}});

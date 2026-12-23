@@ -892,7 +892,7 @@
   }
 
   function emulatorModuleWarning() {
-    return 'Module.dll was not found next to OrionUI.exe. Place Module.dll (and decompiler.exe) beside the UI, then restart.';
+    return 'Module.dll was not found next to OrionUI.exe. Place Module.dll beside the UI, then restart.';
   }
 
   function emulatorInstallWarning() {
@@ -2331,7 +2331,7 @@
         siToggleRow('skipSaveInstance', 'Skip save (fake file)', "Don't serialize the game; only write a tiny placeholder file (for tests)") +
         siToggleRow('decompileScripts', 'Decompile scripts', 'Decompile script bytecode during save (slower)') +
         siSliderRow('decompileLimit', 'Decompile limit', 'Maximum scripts decompiled per save', 0, 256, 'scripts') +
-        siInputRow('decompilerFlags', 'Decompiler flags', 'Optional x-decompile-flags value used when decompiling', 'optional flags') +
+        siInputRow('decompilerFlags', 'Decompiler flags', 'Optional Tovek flag list used when decompiling', 'optional flags') +
         siToggleRow('savePlayers', 'Save Players service', 'Include the Players service and its children') +
         siToggleRow('savePlayerCharacters', 'Save player characters', 'Include character models currently parented to Workspace') +
         siToggleRow('saveNilInstances', 'Save nil instances', 'Include instances from getnilinstances()') +
@@ -2459,7 +2459,7 @@
       // groups are rendered right after DOM insertion so search input keeps focus
       setTimeout(renderBlocklistGroups, 0);
     } else if (tab.id === 'about') {
-      const ver = state.version || '1.5.10';
+      const ver = state.version || '1.6.1';
       html += '<div class="section-label">ABOUT</div><div class="settings-card padded">' +
         '<div class="about-hero"><div class="about-mark" style="background:transparent;padding:0"><img class="about-mark-img" src="vendor/icons/orion_logo.png" alt="Orion"></div><div><div class="about-title">Orion v' + esc(ver) + '</div>' +
         '<div class="about-sub">Built for the Roblox client</div></div></div>' +
@@ -4926,7 +4926,7 @@
       const statusSub = $('bootStatusSub');
       const stage = $('bootStage');
       const fill = $('bootFill');
-      if (subtitle) subtitle.textContent = 'Orion for Windows   ·   version ' + (state.version || '1.5.10');
+      if (subtitle) subtitle.textContent = 'Orion for Windows   ·   version ' + (state.version || '1.6.1');
       const bootCanvas = $('bootAscii');
       if (bootCanvas && window.OrionAscii) {
         window.OrionAscii.create(bootCanvas, {

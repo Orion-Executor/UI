@@ -34,4 +34,4 @@ $out = Join-Path $root "build\bin\x64\Release\OrionUI.exe"
 Write-Host ""
 Write-Host "Build complete:"
 Write-Host ("  OrionUI.exe  " + $out)
-Write-Host "Runtime sidecar files (not built here): Module.dll, decompiler.exe, RobloxPlayerBeta.dll / Emulator.dll"
+Write-Host "Runtime sidecar files (not built here): Module.dll, RobloxPlayerBeta.dll / Emulator.dll"
