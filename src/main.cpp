@@ -470,7 +470,7 @@ bool BridgeRequest(const std::string& method, const json& params, json& result, 
 {
     if (!EmulatorReadyForAttach())
     {
-        error = "Attach is blocked: place Module.dll and the emulator DLL next to OrionUI.exe and wait for the emulator to be installed (close Roblox if it is running).";
+        error = "Attach is blocked: install Module.dll and the emulator from OrionUI first (close Roblox if it is running).";
         return false;
     }
     json reg;
@@ -635,35 +635,45 @@ std::string UrlEncodeComponent(const std::string& value)
 
 // HTTPS GET through WinHTTP (used for ScriptBlox so the browser works without
 // injecting the module into Roblox).
-bool WinHttpHttpsRequest(const wchar_t* method, const std::wstring& hostName, const std::wstring& path,
-                         const std::string& body, const wchar_t* extraHeaders, std::string& response, std::string& error)
+struct WinHttpAttemptResult
 {
-    HINTERNET session = WinHttpOpen(L"OrionUI/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-                                    WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session)
-        session = WinHttpOpen(L"OrionUI/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
-                              WINHTTP_NO_PROXY_BYPASS, 0);
+    bool ok = false;
+    bool gotResponse = false;
+    DWORD winError = 0;
+    DWORD status = 0;
+    std::string data;
+    std::string error;
+};
+
+WinHttpAttemptResult WinHttpHttpsAttempt(DWORD accessType, const wchar_t* method, const std::wstring& hostName,
+                                         const std::wstring& path, const std::string& body, const wchar_t* extraHeaders)
+{
+    WinHttpAttemptResult result;
+    HINTERNET session = WinHttpOpen(L"OrionUI/1.0", accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session)
     {
-        error = "WinHttpOpen failed";
-        return false;
+        result.winError = GetLastError();
+        result.error = "WinHttpOpen failed";
+        return result;
     }
-    WinHttpSetTimeouts(session, 8000, 8000, 15000, 60000);
+    WinHttpSetTimeouts(session, 6000, 6000, 10000, 30000);
     HINTERNET connect = WinHttpConnect(session, hostName.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!connect)
     {
+        result.winError = GetLastError();
         WinHttpCloseHandle(session);
-        error = "Could not reach " + WideToUtf8(hostName);
-        return false;
+        result.error = "Could not reach " + WideToUtf8(hostName);
+        return result;
     }
     HINTERNET request = WinHttpOpenRequest(connect, method, path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     if (!request)
     {
+        result.winError = GetLastError();
         WinHttpCloseHandle(connect);
         WinHttpCloseHandle(session);
-        error = "WinHttpOpenRequest failed";
-        return false;
+        result.error = "WinHttpOpenRequest failed";
+        return result;
     }
     DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
@@ -676,18 +686,29 @@ bool WinHttpHttpsRequest(const wchar_t* method, const std::wstring& hostName, co
     BOOL ok = WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(-1),
                                  body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
                                  static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0);
+    if (!ok)
+        result.winError = GetLastError();
     if (ok)
+    {
         ok = WinHttpReceiveResponse(request, nullptr);
+        if (!ok)
+            result.winError = GetLastError();
+    }
     DWORD status = 0;
     DWORD statusSize = sizeof(status);
     if (ok)
+    {
         WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                             &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+        result.status = status;
+        result.gotResponse = true;
+    }
     while (ok)
     {
         DWORD available = 0;
         if (!WinHttpQueryDataAvailable(request, &available))
         {
+            result.winError = GetLastError();
             ok = FALSE;
             break;
         }
@@ -697,8 +718,8 @@ bool WinHttpHttpsRequest(const wchar_t* method, const std::wstring& hostName, co
         DWORD read = 0;
         if (!WinHttpReadData(request, chunk.data(), available, &read) || read == 0)
             break;
-        response.append(chunk.data(), read);
-        if (response.size() > 128u * 1024u * 1024u)
+        result.data.append(chunk.data(), read);
+        if (result.data.size() > 128u * 1024u * 1024u)
             break;
     }
     WinHttpCloseHandle(request);
@@ -706,15 +727,59 @@ bool WinHttpHttpsRequest(const wchar_t* method, const std::wstring& hostName, co
     WinHttpCloseHandle(session);
     if (!ok)
     {
+        result.data.clear();
+        result.error = "Request to " + WideToUtf8(hostName) + " failed";
+        return result;
+    }
+    result.ok = (status == 200);
+    if (!result.ok)
+    {
+        result.data.clear();
+        result.error = "HTTP " + std::to_string(status) + " from " + WideToUtf8(hostName);
+    }
+    return result;
+}
+
+bool WinHttpHttpsRequest(const wchar_t* method, const std::wstring& hostName, const std::wstring& path,
+                         const std::string& body, const wchar_t* extraHeaders, std::string& response, std::string& error)
+{
+    // WinHTTP's automatic proxy (WPAD/PAC) can time out even when the configured
+    // proxy / direct connection works (WinHTTP error 12002). Try the default
+    // configuration first, then automatic, then a direct connection.
+    static const DWORD kModes[] = {WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                   WINHTTP_ACCESS_TYPE_NO_PROXY};
+    WinHttpAttemptResult last;
+    bool haveLast = false;
+    for (DWORD mode : kModes)
+    {
+        WinHttpAttemptResult attempt = WinHttpHttpsAttempt(mode, method, hostName, path, body, extraHeaders);
+        if (attempt.ok)
+        {
+            response = std::move(attempt.data);
+            error.clear();
+            return true;
+        }
+        // A real HTTP response (403 rate limit, 404, ...) means the network path
+        // works; only retry on transport / proxy / TLS failures.
+        if (attempt.gotResponse)
+        {
+            last = std::move(attempt);
+            haveLast = true;
+            break;
+        }
+        last = std::move(attempt);
+        haveLast = true;
+    }
+    response.clear();
+    if (!haveLast)
+    {
         error = "Request to " + WideToUtf8(hostName) + " failed";
         return false;
     }
-    if (status != 200)
-    {
-        error = "HTTP " + std::to_string(status) + " from " + WideToUtf8(hostName);
-        return false;
-    }
-    return true;
+    error = last.error.empty() ? ("Request to " + WideToUtf8(hostName) + " failed") : last.error;
+    if (last.winError != 0 && last.error.rfind("HTTP ", 0) != 0)
+        error += " (WinHTTP error " + std::to_string(last.winError) + ")";
+    return false;
 }
 
 bool WinHttpGetHttps(const std::wstring& hostName, const std::wstring& path, std::string& response, std::string& error)
@@ -1941,39 +2006,33 @@ bool CopyFileIfDifferent(const fs::path& source, const fs::path& dest)
     return CopyFileBinary(source, dest);
 }
 
-// Deploys the side-by-side Module.dll from next
-// to OrionUI.exe into Versions\Orion (Orion2..Orion6 fallback when locked).
-fs::path ExtractOrionModuleFiles()
+// Module.dll lives in the Roblox data folder (Versions\Orion, with
+// Orion2..Orion6 as locked-file fallbacks). Nothing is placed next to
+// OrionUI.exe; the updater installs Module.dll directly into Versions\Orion.
+std::vector<fs::path> OrionModuleCandidates()
 {
-    const fs::path uiDir = UiDirectory();
-    std::error_code ec;
-    const fs::path moduleSrc = uiDir / L"Module.dll";
-    if (!fs::is_regular_file(moduleSrc, ec))
-        return {};
     static const wchar_t* const kModuleFolders[] = {L"Orion", L"Orion2", L"Orion3", L"Orion4", L"Orion5", L"Orion6"};
+    std::vector<fs::path> out;
     const fs::path versionsRoot = LocalAppData() / L"Roblox" / L"Versions";
     for (const wchar_t* folderName : kModuleFolders)
+        out.push_back(versionsRoot / folderName / L"Module.dll");
+    return out;
+}
+
+fs::path InstalledOrionModulePath()
+{
+    std::error_code ec;
+    for (const auto& candidate : OrionModuleCandidates())
     {
-        const fs::path folder = versionsRoot / folderName;
-        fs::create_directories(folder, ec);
-        const fs::path candidate = folder / L"Module.dll";
-        if (!CopyFileIfDifferent(moduleSrc, candidate))
-            continue;
-        return candidate;
+        if (fs::is_regular_file(candidate, ec) && !ec)
+            return candidate;
     }
     return {};
 }
 
 fs::path OrionModulePath()
 {
-    static std::mutex mutex;
-    static fs::path cached;
-    std::lock_guard<std::mutex> lock(mutex);
-    std::error_code ec;
-    if (!cached.empty() && fs::is_regular_file(cached, ec))
-        return cached;
-    cached = ExtractOrionModuleFiles();
-    return cached;
+    return InstalledOrionModulePath();
 }
 
 // ---------------------------------------------------------------------------
@@ -2142,22 +2201,14 @@ std::string ReadModuleDllVersionFromFile(const fs::path& path)
 
 std::string CurrentLocalModuleVersion(fs::path* pathOut = nullptr)
 {
-    std::error_code ec;
-    const fs::path sidecar = UiDirectory() / L"Module.dll";
-    if (fs::is_regular_file(sidecar, ec))
-    {
-        if (pathOut)
-            *pathOut = sidecar;
-        return ReadModuleDllVersionFromFile(sidecar);
-    }
-    const fs::path installed = LocalAppData() / L"Roblox" / L"Versions" / L"Orion" / L"Module.dll";
-    if (fs::is_regular_file(installed, ec))
-    {
-        if (pathOut)
-            *pathOut = installed;
-        return ReadModuleDllVersionFromFile(installed);
-    }
-    return {};
+    // The module is installed directly into Roblox\Versions\Orion (no sidecar
+    // next to OrionUI.exe). Missing from that folder means "not installed".
+    const fs::path installed = InstalledOrionModulePath();
+    if (installed.empty())
+        return {};
+    if (pathOut)
+        *pathOut = installed;
+    return ReadModuleDllVersionFromFile(installed);
 }
 
 ModuleReleaseInfo CheckModuleUpdate()
@@ -2302,19 +2353,13 @@ bool InstallModuleUpdate(std::string& message, std::string& error)
         }
         return true;
     };
-    const fs::path sidecar = UiDirectory() / L"Module.dll";
     const fs::path installed = LocalAppData() / L"Roblox" / L"Versions" / L"Orion" / L"Module.dll";
-    const bool sidecarOk = writeTarget(sidecar);
-    bool installedOk = false;
-    if (installed != sidecar)
-        installedOk = writeTarget(installed);
-    if (!sidecarOk && !installedOk)
+    if (!writeTarget(installed))
     {
-        error = "Could not replace Module.dll (close Roblox and try again)";
+        error = "Could not replace Module.dll in Roblox\\Versions\\Orion (close Roblox and try again)";
         return false;
     }
-    message = installedOk ? ("Updated to v" + pending.latestVersion + " (restart Roblox)")
-                          : ("Updated to v" + pending.latestVersion + " (restart Roblox to finish)");
+    message = "Updated to v" + pending.latestVersion + " (restart Roblox to finish)";
     {
         std::lock_guard<std::mutex> lock(g_moduleReleaseMutex);
         g_moduleRelease.available = false;
@@ -2323,41 +2368,6 @@ bool InstallModuleUpdate(std::string& message, std::string& error)
         g_moduleRelease.message = message;
     }
     return true;
-}
-
-// The emulator DLL is accepted next to OrionUI.exe as RobloxPlayerBeta.dll or
-// Emulator.dll (the build output names).
-const std::vector<uint8_t>& EmulatorDllBytes()
-{
-    static std::mutex mutex;
-    static std::vector<uint8_t> bytes;
-    static fs::path cachedPath;
-    static fs::file_time_type cachedTime{};
-    std::lock_guard<std::mutex> lock(mutex);
-    const fs::path uiDir = UiDirectory();
-    static const wchar_t* const kNames[] = {L"RobloxPlayerBeta.dll", L"Emulator.dll"};
-    for (const wchar_t* name : kNames)
-    {
-        const fs::path candidate = uiDir / name;
-        std::error_code ec;
-        if (!fs::is_regular_file(candidate, ec) || !IsEmulatorDllFile(candidate))
-            continue;
-        const fs::file_time_type writeTime = fs::last_write_time(candidate, ec);
-        if (candidate == cachedPath && !bytes.empty() && !ec && writeTime == cachedTime)
-            return bytes;
-        std::vector<uint8_t> loaded;
-        if (ReadFileBinary(candidate, loaded))
-        {
-            bytes = std::move(loaded);
-            cachedPath = candidate;
-            cachedTime = writeTime;
-            return bytes;
-        }
-    }
-    bytes.clear();
-    cachedPath.clear();
-    cachedTime = fs::file_time_type{};
-    return bytes;
 }
 
 // Decodes Roblox's RobloxCookies.dat (JSON with a DPAPI-protected base64 blob
@@ -2526,11 +2536,12 @@ EmulatorReleaseInfo SelectEmulatorRelease(const fs::path& targetFolder)
     return info;
 }
 
-// Tracks which GitHub release the sidecar emulator DLL came from so the
-// updater can report the installed version and detect newer builds.
+// Tracks which GitHub release the installed emulator DLL came from so the
+// updater can report the installed version and detect newer builds. Stored in
+// Orion's app data folder, never next to OrionUI.exe.
 fs::path EmulatorReleaseMarkerFile()
 {
-    return UiDirectory() / L"emulator-release.json";
+    return LocalAppData() / L"Orion" / L"emulator-release.json";
 }
 
 std::string ReadEmulatorReleaseTag()
@@ -2552,24 +2563,71 @@ void SaveEmulatorReleaseMarker(const EmulatorReleaseInfo& rel)
     WriteFileText(EmulatorReleaseMarkerFile(), doc.dump(2));
 }
 
-// Downloads the emulator DLL from Orion-Executor/Emulator releases into
-// UiDirectory()/RobloxPlayerBeta.dll (next to OrionUI.exe) and verifies it
-// against the release's artifacts.sha256 when available. When force is true an
-// existing sidecar is replaced by the latest release (updater install).
+// Returns true when localPath's SHA-256 matches the release's artifacts.sha256
+// entry for RobloxPlayerBeta.dll. `compared` tells whether a checksum was found.
+bool LocalFileMatchesEmulatorReleaseSum(const fs::path& localPath, const EmulatorReleaseInfo& rel, bool& compared)
+{
+    compared = false;
+    if (rel.sumsUrl.empty())
+        return false;
+    std::vector<uint8_t> localBytes;
+    if (!ReadFileBinary(localPath, localBytes) || localBytes.empty())
+        return false;
+    std::string sums;
+    std::string sumsError;
+    std::wstring sumsHost;
+    std::wstring sumsPath;
+    if (!SplitHttpsUrl(rel.sumsUrl, sumsHost, sumsPath) ||
+        !WinHttpHttpsRequest(L"GET", sumsHost, sumsPath, {}, nullptr, sums, sumsError))
+        return false;
+    std::string expected;
+    std::istringstream iss(sums);
+    std::string line;
+    while (std::getline(iss, line))
+    {
+        const std::string trimmed = TrimAsciiCopy(line);
+        if (trimmed.size() < 66 || trimmed.find("RobloxPlayerBeta.dll") == std::string::npos)
+            continue;
+        expected = LowerAsciiCopy(trimmed.substr(0, 64));
+        break;
+    }
+    if (expected.empty())
+        return false;
+    compared = true;
+    return Sha256HexString(localBytes.data(), localBytes.size()) == expected;
+}
+
+// Downloads the emulator DLL from Orion-Executor/Emulator releases directly
+// into targetFolder\RobloxPlayerBeta.dll (never next to OrionUI.exe), verifies
+// it against artifacts.sha256 and backs up the stock Roblox DLL once.
 bool DownloadEmulatorDllForFolder(const fs::path& targetFolder, std::string& message, std::string& error, bool force = false)
 {
-    const fs::path sidecar = UiDirectory() / L"RobloxPlayerBeta.dll";
-    if (!force)
-    {
-        std::error_code ec;
-        if (fs::is_regular_file(sidecar, ec) && IsEmulatorDllFile(sidecar))
-            return true;
-    }
+    const fs::path targetDll = targetFolder / L"RobloxPlayerBeta.dll";
     const EmulatorReleaseInfo rel = SelectEmulatorRelease(targetFolder);
     if (!rel.ok)
     {
         error = rel.error.empty() ? "Could not find emulator release" : rel.error;
         return false;
+    }
+    std::error_code ec;
+    const bool targetIsEmulator = fs::is_regular_file(targetDll, ec) && IsEmulatorDllFile(targetDll);
+    if (!force && targetIsEmulator)
+    {
+        const std::string markerTag = ReadEmulatorReleaseTag();
+        bool same = !markerTag.empty() && markerTag == rel.tagName;
+        if (!same)
+        {
+            bool compared = false;
+            if (LocalFileMatchesEmulatorReleaseSum(targetDll, rel, compared))
+                same = true;
+        }
+        if (same)
+        {
+            if (markerTag != rel.tagName)
+                SaveEmulatorReleaseMarker(rel);
+            message = "Emulator already installed (" + rel.tagName + ")";
+            return true;
+        }
     }
     std::string dll;
     std::string reqError;
@@ -2616,21 +2674,40 @@ bool DownloadEmulatorDllForFolder(const fs::path& targetFolder, std::string& mes
             }
         }
     }
-    const fs::path tmp = fs::path(sidecar.wstring() + L".orion-tmp");
-    if (!WriteFileBytes(tmp, dll.data(), dll.size()))
+    if (!OrionUI::FindRobloxProcesses().empty())
     {
-        error = "Could not write emulator DLL";
+        error = "Roblox is already running. Close Roblox completely, then install the emulator again.";
         return false;
     }
-    if (!MoveFileExW(tmp.c_str(), sidecar.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    // Preserve the stock Roblox DLL once before the first replacement.
+    if (fs::is_regular_file(targetDll, ec) && !IsEmulatorDllFile(targetDll))
     {
-        std::error_code ec;
+        const fs::path backupDir = LocalAppData() / L"Orion" / L"emulator-backup" / targetFolder.filename();
+        const fs::path backupFile = backupDir / L"RobloxPlayerBeta.dll";
+        if (!fs::is_regular_file(backupFile, ec))
+            CopyFileBinary(targetDll, backupFile);
+    }
+    const fs::path tmp = fs::path(targetDll.wstring() + L".orion-tmp");
+    if (!WriteFileBytes(tmp, dll.data(), dll.size()))
+    {
+        error = "Could not write the emulator DLL into the Roblox folder";
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), targetDll.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        const DWORD code = GetLastError();
         fs::remove(tmp, ec);
-        error = "Could not place emulator DLL next to OrionUI.exe";
+        error = "Could not replace RobloxPlayerBeta.dll in the Roblox folder (error " + std::to_string(code) +
+                "). Close Roblox and try again.";
+        return false;
+    }
+    if (!IsEmulatorDllFile(targetDll))
+    {
+        error = "Installed emulator DLL verification failed";
         return false;
     }
     SaveEmulatorReleaseMarker(rel);
-    message = "Downloaded emulator " + rel.tagName;
+    message = "Installed emulator " + rel.tagName;
     return true;
 }
 
@@ -2709,35 +2786,12 @@ void EnsureEmulatorInstalledLocked()
     info.foundTarget = true;
     info.launcher = LauncherLabelForVersionsRoot(info.folder.parent_path());
     info.dllPath = info.folder / L"RobloxPlayerBeta.dll";
-    const auto& bytes = EmulatorDllBytes();
-    if (bytes.empty())
-    {
-        // Not an error state: the installer downloads RobloxPlayerBeta.dll from
-        // Orion-Executor/Emulator releases before deploying it.
-        info.installed = false;
-        info.blocked = false;
-        info.message = "Emulator will be downloaded from GitHub when installing";
-        g_emuInstall = info;
-        return;
-    }
     std::error_code ec;
-    const bool exists = fs::is_regular_file(info.dllPath, ec);
-    const int64_t stamp = exists
-                              ? static_cast<int64_t>(fs::last_write_time(info.dllPath, ec).time_since_epoch().count())
-                              : 0;
-    // Fast path: the target is still the emulator we already verified.
-    if (g_emuInstall.installed && g_emuInstall.dllPath == info.dllPath && g_emuInstall.dllStamp == stamp && exists)
+    // The emulator is installed directly into the Roblox version folder; there
+    // is no sidecar copy next to OrionUI.exe. Just detect what is in Roblox.
+    if (fs::is_regular_file(info.dllPath, ec) && IsEmulatorDllFile(info.dllPath))
     {
         info.installed = true;
-        info.dllStamp = stamp;
-        info.message = "Emulator installed";
-        g_emuInstall = info;
-        return;
-    }
-    if (FileEqualsBytes(info.dllPath, bytes))
-    {
-        info.installed = true;
-        info.dllStamp = stamp;
         info.message = "Emulator installed";
         g_emuInstall = info;
         return;
@@ -2745,47 +2799,13 @@ void EnsureEmulatorInstalledLocked()
     if (HasRunningRobloxProcess())
     {
         info.blocked = true;
-        info.message = "Roblox is already running, so RobloxPlayerBeta.dll could not be replaced. Close Roblox completely and restart OrionUI; attach is disabled until the emulator is installed.";
+        info.message = "Roblox is already running, so RobloxPlayerBeta.dll could not be installed. Close Roblox completely and restart OrionUI.";
         g_emuInstall = info;
         return;
     }
-    // Preserve the stock Roblox DLL once before the first replacement.
-    if (exists && !IsEmulatorDllFile(info.dllPath))
-    {
-        const fs::path backupDir = LocalAppData() / L"Orion" / L"emulator-backup" / info.folder.filename();
-        const fs::path backupFile = backupDir / L"RobloxPlayerBeta.dll";
-        if (!fs::is_regular_file(backupFile, ec))
-            CopyFileBinary(info.dllPath, backupFile);
-    }
-    const fs::path temp = info.folder / L"RobloxPlayerBeta.dll.orion-tmp";
-    if (!WriteFileBytes(temp, bytes.data(), bytes.size()))
-    {
-        info.blocked = true;
-        info.message = "Could not write the emulator DLL into the Roblox version folder. Attach is disabled until the emulator is installed.";
-        g_emuInstall = info;
-        return;
-    }
-    if (!MoveFileExW(temp.c_str(), info.dllPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-    {
-        const DWORD error = GetLastError();
-        std::error_code removeEc;
-        fs::remove(temp, removeEc);
-        info.blocked = true;
-        info.message = "RobloxPlayerBeta.dll could not be replaced (error " + std::to_string(error) +
-                       "). Close Roblox completely and restart OrionUI; attach is disabled until the emulator is installed.";
-        g_emuInstall = info;
-        return;
-    }
-    info.installed = FileEqualsBytes(info.dllPath, bytes);
-    if (!info.installed)
-    {
-        info.blocked = true;
-        info.message = "Emulator DLL verification failed after installation. Attach is disabled.";
-        g_emuInstall = info;
-        return;
-    }
-    info.dllStamp = static_cast<int64_t>(fs::last_write_time(info.dllPath, ec).time_since_epoch().count());
-    info.message = "Emulator installed";
+    info.installed = false;
+    info.blocked = false;
+    info.message = "Emulator is not installed into the Roblox folder. Use Install.";
     g_emuInstall = info;
 }
 
@@ -2842,47 +2862,22 @@ EmulatorUpdateInfo CheckEmulatorUpdate()
     info.ok = true;
     info.tagName = rel.tagName;
     info.latestVersion = rel.tagName;
-    const std::string markerTag = ReadEmulatorReleaseTag();
-    std::error_code ec;
-    const fs::path sidecar = UiDirectory() / L"RobloxPlayerBeta.dll";
     const fs::path targetDll = target / L"RobloxPlayerBeta.dll";
-    const bool targetInstalled = IsEmulatorDllFile(targetDll);
-    const bool haveSidecar = fs::is_regular_file(sidecar, ec) && IsEmulatorDllFile(sidecar);
-    if (!haveSidecar)
+    std::error_code ec;
+    if (!fs::is_regular_file(targetDll, ec) || !IsEmulatorDllFile(targetDll))
     {
         info.missing = true;
         info.available = true;
-        info.message = "Emulator is not installed";
+        info.message = "Emulator is not installed into the Roblox folder";
         return info;
     }
+    const std::string markerTag = ReadEmulatorReleaseTag();
     bool same = !markerTag.empty() && markerTag == rel.tagName;
-    if (!same && !rel.sumsUrl.empty())
+    if (!same)
     {
-        std::vector<uint8_t> localBytes;
-        if (ReadFileBinary(sidecar, localBytes) && !localBytes.empty())
-        {
-            std::string sums;
-            std::string sumsError;
-            std::wstring sumsHost;
-            std::wstring sumsPath;
-            if (SplitHttpsUrl(rel.sumsUrl, sumsHost, sumsPath) &&
-                WinHttpHttpsRequest(L"GET", sumsHost, sumsPath, {}, nullptr, sums, sumsError))
-            {
-                std::string expected;
-                std::istringstream iss(sums);
-                std::string line;
-                while (std::getline(iss, line))
-                {
-                    const std::string trimmed = TrimAsciiCopy(line);
-                    if (trimmed.size() < 66 || trimmed.find("RobloxPlayerBeta.dll") == std::string::npos)
-                        continue;
-                    expected = LowerAsciiCopy(trimmed.substr(0, 64));
-                    break;
-                }
-                if (!expected.empty())
-                    same = Sha256HexString(localBytes.data(), localBytes.size()) == expected;
-            }
-        }
+        bool compared = false;
+        if (LocalFileMatchesEmulatorReleaseSum(targetDll, rel, compared))
+            same = true;
     }
     if (!same)
     {
@@ -2894,13 +2889,6 @@ EmulatorUpdateInfo CheckEmulatorUpdate()
     if (markerTag != rel.tagName)
         SaveEmulatorReleaseMarker(rel);
     info.currentVersion = rel.tagName;
-    if (!targetInstalled)
-    {
-        info.missing = true;
-        info.available = true;
-        info.message = "Emulator is not installed into the Roblox folder";
-        return info;
-    }
     info.message = "Up to date (" + rel.tagName + ")";
     return info;
 }
@@ -3417,7 +3405,7 @@ void HandleWebMessage(const std::string& raw)
                     message = g_emuInstall.message;
                 }
                 if (OrionModulePath().empty())
-                    message = "Module.dll was not found next to OrionUI.exe. Place Module.dll beside the UI, then restart.";
+                    message = "Module.dll was not found in Roblox\\Versions\\Orion. Use Install in OrionUI.";
                 else if (message.empty() || message == "Emulator installed")
                     message = "Attach is blocked. Close Roblox, restart OrionUI and launch Roblox again.";
                 PostEventFromAnyThread(json{{"type", "injectResult"}, {"ok", false}, {"pid", pid}, {"message", message}});
@@ -3621,20 +3609,21 @@ void HandleWebMessage(const std::string& raw)
                 if (fs::is_regular_file(pickedPath / L"RobloxPlayerBeta.exe", folderEc))
                 {
                     SaveEmulatorFolderOverride(pickedPath.wstring());
-                    if (EmulatorDllBytes().empty())
-                    {
-                        std::string dlError;
-                        if (!DownloadEmulatorDllForFolder(pickedPath, downloadMessage, dlError))
-                            folderError = dlError;
-                    }
+                    std::string dlError;
+                    if (!DownloadEmulatorDllForFolder(pickedPath, downloadMessage, dlError))
+                        folderError = dlError;
                 }
                 else
                     folderError = "RobloxPlayerBeta.exe was not found in that folder";
             }
-            else if (EmulatorDllBytes().empty())
+            else
             {
                 const fs::path target = FindRobloxInstallTargetFolder();
-                if (!target.empty())
+                if (target.empty())
+                {
+                    folderError = "Roblox installation was not found";
+                }
+                else
                 {
                     std::string dlError;
                     if (!DownloadEmulatorDllForFolder(target, downloadMessage, dlError))

@@ -951,14 +951,14 @@
   }
 
   function emulatorModuleWarning() {
-    return 'Module.dll was not found next to OrionUI.exe. Place Module.dll beside the UI, then restart.';
+    return 'Module.dll was not found in Roblox\\Versions\\Orion. Use Install in OrionUI.';
   }
 
   function emulatorInstallWarning() {
     const e = integ.emulatorInstall;
     if (e && e.moduleAvailable === false) return emulatorModuleWarning();
     if (e && e.message) return e.message;
-    return 'Emulator is not installed. Close Roblox, restart OrionUI to install it, then launch Roblox again.';
+    return 'Emulator is not installed into the Roblox folder. Use Install/Reinstall in OrionUI.';
   }
 
   function applyEmulatorInstall(data) {
@@ -2450,7 +2450,7 @@
       }
       html += '<div class="section-label">EMULATOR</div>' +
         ((blocked || moduleMissing) ? '<div class="inst-warning emu-warning">' + si('stop') + '<div><div class="inst-warning-title">' +
-          (moduleMissing ? 'Module.dll not found next to OrionUI.exe' : 'Emulator could not be installed') + '</div>' +
+          (moduleMissing ? 'Module.dll not installed in Roblox folder' : 'Emulator could not be installed') + '</div>' +
           '<div class="inst-warning-text">' + esc(moduleMissing ? emulatorModuleWarning() : ((install && install.message) || 'Close Roblox completely and restart OrionUI.')) + '</div></div></div>' : '') +
         '<div class="settings-card padded"><div class="card-head-row" style="padding:0 0 8px"><div><div class="card-title">Emulator</div>' +
         '<div class="card-desc">' + esc(desc) + '</div></div>' + badge + '</div>' +
