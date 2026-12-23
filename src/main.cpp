@@ -200,11 +200,14 @@ const WebResourceEntry kWebResources[] = {
     {IDR_WEB_INDEX, L"index.html"},
     {IDR_WEB_STYLE, L"style.css"},
     {IDR_WEB_DATA, L"data.js"},
+    {IDR_WEB_THEMES, L"themes.js"},
+    {IDR_WEB_ASCII, L"ascii-bg.js"},
     {IDR_WEB_MONACO_SETUP, L"monaco-setup.js"},
     {IDR_WEB_APP, L"app.js"},
     {IDR_WEB_ICON_SOLAR, L"vendor\\icons\\solar_icons.png"},
     {IDR_WEB_ICON_ROBLOX, L"vendor\\icons\\roblox_icons.png"},
     {IDR_WEB_ICON_MARK, L"vendor\\icons\\orion_mark.png"},
+    {IDR_WEB_ICON_LOGO, L"vendor\\icons\\orion_logo.png"},
     {IDR_WEB_ROBLOX_ICON_NAMES, L"vendor\\icons\\roblox_icon_names.js"},
     {IDR_WEB_APP_ICON, L"vendor\\icons\\orion_app_icon.png"},
     {IDR_MONACO_LOADER, L"vendor\\monaco\\vs\\loader.min.js"},
@@ -263,13 +266,33 @@ void UpdateWebBounds()
         return;
     RECT rc{};
     GetClientRect(app.hwnd, &rc);
-    const int inset = IsZoomed(app.hwnd) ? 0 : kResizeBorder;
-    RECT bounds{inset, inset, rc.right - inset, rc.bottom - inset};
-    if (bounds.right < bounds.left)
-        bounds.right = bounds.left;
-    if (bounds.bottom < bounds.top)
-        bounds.bottom = bounds.top;
+    // The web layer covers the whole client area; rounded corners come from the
+    // window region (ApplyWindowRegion) so no host-coloured ring is ever visible.
+    RECT bounds{0, 0, rc.right, rc.bottom};
     app.controller->put_Bounds(bounds);
+}
+
+// Rounded frameless window: clip the whole window (WebView included) to a 14px
+// radius region. Maximized windows stay square so they fill the work area.
+void ApplyWindowRegion(HWND hwnd)
+{
+    if (!hwnd || IsIconic(hwnd))
+        return;
+    if (IsZoomed(hwnd))
+    {
+        SetWindowRgn(hwnd, nullptr, TRUE);
+        return;
+    }
+    RECT rc{};
+    GetWindowRect(hwnd, &rc);
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0)
+        return;
+    const int diameter = 28; // 14px corner radius
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diameter, diameter);
+    if (rgn)
+        SetWindowRgn(hwnd, rgn, TRUE);
 }
 
 void SetClipboardText(const std::string& text)
@@ -1238,6 +1261,118 @@ bool DeleteSavedAccount(const std::string& id)
     bool removed = fs::remove(folder / (Utf8ToWide(id) + L".json"), ec) && !ec;
     fs::remove(folder / (Utf8ToWide(id) + L".dat"), ec);
     return removed;
+}
+
+std::string SanitizeRobloxCookie(const std::string& raw)
+{
+    std::string c = raw;
+    auto trim = [](std::string& s) {
+        size_t a = 0, b = s.size();
+        while (a < b && (unsigned char)s[a] <= ' ') ++a;
+        while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+        s = s.substr(a, b - a);
+    };
+    trim(c);
+    if (c.size() >= 15 && _strnicmp(c.c_str(), ".ROBLOSECURITY=", 15) == 0)
+        c = c.substr(15);
+    trim(c);
+    if (c.size() >= 2 && ((c.front() == '"' && c.back() == '"') || (c.front() == '\'' && c.back() == '\'')))
+        c = c.substr(1, c.size() - 2);
+    trim(c);
+    return c;
+}
+
+// Validate a .ROBLOSECURITY cookie against Roblox and save it as a launchable
+// account (SUQUI AccountManager flow: users/authenticated + avatar headshot).
+bool AddAccountFromCookie(const std::string& rawCookie, json& outAccount, std::string& error)
+{
+    const std::string cookie = SanitizeRobloxCookie(rawCookie);
+    if (cookie.empty() || cookie.size() > 4096)
+    {
+        error = "Paste a valid .ROBLOSECURITY cookie";
+        return false;
+    }
+    const std::wstring cookieHeader = L"Cookie: .ROBLOSECURITY=" + Utf8ToWide(cookie) + L"\r\n";
+    std::string body;
+    std::string reqError;
+    if (!WinHttpHttpsRequest(L"GET", L"users.roblox.com", L"/v1/users/authenticated", {}, cookieHeader.c_str(), body, reqError))
+    {
+        error = "Cookie validation failed (" + reqError + ")";
+        return false;
+    }
+    json info = json::parse(body, nullptr, false);
+    if (info.is_discarded() || !info.is_object() || !info.contains("id"))
+    {
+        error = "Roblox rejected this cookie (check that it is not expired)";
+        return false;
+    }
+    uint64_t userId = 0;
+    if (info["id"].is_number_unsigned()) userId = info["id"].get<uint64_t>();
+    else if (info["id"].is_number_integer()) userId = static_cast<uint64_t>(info["id"].get<long long>());
+    const std::string username = info.value("name", std::string{});
+    std::string displayName = info.value("displayName", std::string{});
+    if (displayName.empty()) displayName = username;
+    if (username.empty() || !userId)
+    {
+        error = "Roblox returned an incomplete account";
+        return false;
+    }
+    std::string avatarUrl;
+    std::string thumbError;
+    std::string thumbBody;
+    if (WinHttpGetHttps(L"thumbnails.roblox.com",
+                        L"/v1/users/avatar-headshot?userIds=" + std::to_wstring(userId) +
+                            L"&size=150x150&format=Png&isCircular=false",
+                        thumbBody, thumbError))
+    {
+        json thumbs = json::parse(thumbBody, nullptr, false);
+        if (!thumbs.is_discarded() && thumbs.is_object() && thumbs.contains("data") &&
+            thumbs["data"].is_array() && !thumbs["data"].empty())
+            avatarUrl = thumbs["data"][0].value("imageUrl", std::string{});
+    }
+    const std::string id = MakeAccountId(username, userId);
+    if (!SafeAccountId(id))
+    {
+        error = "Could not create a safe account id";
+        return false;
+    }
+    std::error_code ec;
+    const fs::path folder = AccountsFolder();
+    fs::create_directories(folder, ec);
+    if (ec)
+    {
+        error = "Could not create the accounts folder";
+        return false;
+    }
+    if (!WriteFileText(folder / (Utf8ToWide(id) + L".dat"), cookie))
+    {
+        error = "Could not save the account cookie";
+        return false;
+    }
+    const double savedAt = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    const json record{{"id", id}, {"username", username}, {"displayName", displayName}, {"userId", userId},
+                      {"avatarUrl", avatarUrl}, {"placeId", 0}, {"savedAt", savedAt}, {"hasCookie", true}};
+    WriteFileText(folder / (Utf8ToWide(id) + L".json"), record.dump());
+    outAccount = record;
+    return true;
+}
+
+std::string ReadAccountCookie(const std::string& id, std::string& error)
+{
+    if (!SafeAccountId(id))
+    {
+        error = "Invalid account id";
+        return {};
+    }
+    std::string raw;
+    const fs::path cookie = AccountsFolder() / (Utf8ToWide(id) + L".dat");
+    if (!ReadFileText(cookie, raw) || raw.empty())
+    {
+        error = "Cookie missing for this account";
+        return {};
+    }
+    return SanitizeRobloxCookie(raw);
 }
 
 std::wstring FindRobloxPlayerExecutable()
@@ -2239,6 +2374,27 @@ void HandleWebMessage(const std::string& raw)
     {
         ShowWindow(App().hwnd, IsZoomed(App().hwnd) ? SW_RESTORE : SW_MAXIMIZE);
     }
+    else if (type == "window:resize")
+    {
+        // Web edge handles forward to the native sizing loop (frameless window
+        // has no non-client border of its own).
+        const std::string edge = msg.value("edge", std::string{});
+        UINT hit = 0;
+        if (edge == "n") hit = HTTOP;
+        else if (edge == "s") hit = HTBOTTOM;
+        else if (edge == "e") hit = HTRIGHT;
+        else if (edge == "w") hit = HTLEFT;
+        else if (edge == "ne") hit = HTTOPRIGHT;
+        else if (edge == "nw") hit = HTTOPLEFT;
+        else if (edge == "se") hit = HTBOTTOMRIGHT;
+        else if (edge == "sw") hit = HTBOTTOMLEFT;
+        HWND hwnd = App().hwnd;
+        if (hit && hwnd && !IsZoomed(hwnd) && !IsIconic(hwnd))
+        {
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit, 0);
+        }
+    }
     else if (type == "window:close")
     {
         PostMessageW(App().hwnd, WM_CLOSE, 0, 0);
@@ -2550,6 +2706,42 @@ void HandleWebMessage(const std::string& raw)
                            {"error", ok ? std::string{} : std::string("Could not delete saved account")},
                            {"accounts", LoadSavedAccounts()}});
     }
+    else if (type == "accounts:add-cookie")
+    {
+        const int id = msg.value("id", 0);
+        const std::string cookie = msg.value("cookie", std::string{});
+        std::thread([id, cookie]() {
+            std::string err;
+            json created;
+            const bool ok = AddAccountFromCookie(cookie, created, err);
+            PostEventFromAnyThread(json{{"type", "accountOp"},
+                                        {"id", id},
+                                        {"op", "add-cookie"},
+                                        {"ok", ok},
+                                        {"error", err},
+                                        {"username", ok ? created.value("username", std::string{}) : std::string{}},
+                                        {"accounts", LoadSavedAccounts()}});
+        }).detach();
+    }
+    else if (type == "accounts:copy-cookie")
+    {
+        const int id = msg.value("id", 0);
+        const std::string accountId = msg.value("accountId", std::string{});
+        std::string error;
+        const std::string cookie = ReadAccountCookie(accountId, error);
+        PostJsonToWeb(json{{"type", "accountCookie"},
+                           {"id", id},
+                           {"accountId", accountId},
+                           {"ok", !cookie.empty()},
+                           {"error", error},
+                           {"cookie", cookie}});
+    }
+    else if (type == "browser:open")
+    {
+        const std::wstring url = Utf8ToWide(msg.value("url", std::string{}));
+        if (!url.empty())
+            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
     else if (type == "accounts:launch")
     {
         const int id = msg.value("id", 0);
@@ -2842,17 +3034,17 @@ void InitializeWebView()
                                         }
                                         controller->AddRef();
                                         App().controller = controller;
-                                        // Transparent web background: rounded corners show the
-                                        // black host window instead of WebView2's default white.
+                                        // Match WebView2's default background to the Dark shell so
+                                        // there is never a white flash before the page paints.
                                         Microsoft::WRL::ComPtr<ICoreWebView2Controller2> controller2;
                                         if (SUCCEEDED(controller->QueryInterface(IID_PPV_ARGS(&controller2))) && controller2)
                                         {
-                                            COREWEBVIEW2_COLOR transparent{};
-                                            transparent.A = 0;
-                                            transparent.R = 0;
-                                            transparent.G = 0;
-                                            transparent.B = 0;
-                                            controller2->put_DefaultBackgroundColor(transparent);
+                                            COREWEBVIEW2_COLOR dark{};
+                                            dark.A = 255;
+                                            dark.R = 8;
+                                            dark.G = 8;
+                                            dark.B = 8;
+                                            controller2->put_DefaultBackgroundColor(dark);
                                         }
                                         UpdateWebBounds();
                                         controller->put_IsVisible(TRUE);
@@ -2937,6 +3129,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     }
     case WM_SIZE:
         UpdateWebBounds();
+        ApplyWindowRegion(hwnd);
+        PostJsonToWeb({{"type", "window:state"}, {"maximized", IsZoomed(hwnd) != FALSE}});
         if (IsIconic(hwnd) && App().drag.active)
         {
             App().drag.active = false;
@@ -2983,7 +3177,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         HDC dc = reinterpret_cast<HDC>(wparam);
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        HBRUSH brush = CreateSolidBrush(RGB(0, 0, 0));
+        HBRUSH brush = CreateSolidBrush(RGB(8, 8, 8)); // matches the Dark shell colour
         if (brush)
         {
             FillRect(dc, &rc, brush);
@@ -3040,7 +3234,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     wc.hIconSm = reinterpret_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
                                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
                                                     LR_DEFAULTCOLOR));
-    wc.hbrBackground = CreateSolidBrush(RGB(0, 0, 0));
+    wc.hbrBackground = CreateSolidBrush(RGB(8, 8, 8));
     wc.lpszClassName = L"OrionUIWindow";
     if (!RegisterClassExW(&wc))
         return 1;
@@ -3052,6 +3246,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     const int x = work.left + ((work.right - work.left) - width) / 2;
     const int y = work.top + ((work.bottom - work.top) - height) / 2;
 
+    // Frameless window: the web topbar is the title bar and the host paints no
+    // non-client frame. WM_NCCALCSIZE / WM_NCHITTEST keep the resize border alive.
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Orion", WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX |
                                                                  WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
                                 x, y, width, height, nullptr, nullptr, instance, nullptr);
@@ -3061,13 +3257,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
-    DWORD cornerPref = 2; // DWMWCP_ROUND
+    DWORD cornerPref = 1; // DWMWCP_DONOTROUND — the web shell is flush, keep the frame square
     DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &cornerPref, sizeof(cornerPref));
     DWORD borderColor = 0xFFFFFFFEu; // DWMWA_COLOR_NONE
     DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &borderColor, sizeof(borderColor));
-    DWORD captionColor = 0x00000000u;
-    DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &captionColor, sizeof(captionColor));
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    ApplyWindowRegion(hwnd);
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);

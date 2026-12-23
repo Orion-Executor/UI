@@ -81,6 +81,11 @@
       oth: true,
       raknet: true,
       autoUpdate: false,
+      theme: 'Dark',
+      asciiEffect: 'Swell',
+      blurBg: true,
+      blurRadius: 4,
+      blurVersion: 2,
     },
     toggleKey: 'Insert',
     listeningKey: false,
@@ -183,6 +188,11 @@
     accountsLoaded: false,
     accountsBusy: false,
     savingPid: 0,
+    addAccountOpen: false,
+    addAccountBusy: false,
+    addAccountError: '',
+    accountCookie: '',
+    quickJoin: { placeId: '', jobId: '' },
     batches: JSON.parse(JSON.stringify(D.initialBatches)),
     batchOffset: 0,
     windows: [],
@@ -190,6 +200,7 @@
     zCounter: 60,
     monaco: null,
     monacoReady: false,
+    asciiBackdrop: null,
     outputBuilt: false,
     scriptsBuilt: false,
     explorerBuilt: false,
@@ -209,8 +220,14 @@
         const at = Number(saved.activeTab || 0);
         state.activeTab = Number.isFinite(at) && at >= 0 && at < state.tabs.length ? at : 0;
       }
-      if (saved.settings && typeof saved.settings === 'object')
+      if (saved.settings && typeof saved.settings === 'object') {
         Object.assign(state.settings, saved.settings);
+        // Older saves could sit at a near-invisible blur (e.g. 2px); bump once.
+        if (saved.settings.blurVersion !== 2) {
+          if (!(Number(state.settings.blurRadius) >= 4)) state.settings.blurRadius = 4;
+          state.settings.blurVersion = 2;
+        }
+      }
       if (saved.saveInstance && typeof saved.saveInstance === 'object')
         Object.assign(state.saveInstance, saved.saveInstance);
       if (Array.isArray(saved.autoexecScripts) && saved.autoexecScripts.length)
@@ -230,6 +247,7 @@
   // Small helpers
   // -----------------------------------------------------------------------
   const $ = (id) => document.getElementById(id);
+  function setStatusPos(text) { const el = $('statusPos'); if (el) el.textContent = text; }
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -372,6 +390,10 @@
 
   function handleHostEvent(data) {
     if (!data || typeof data !== 'object') return;
+    if (data.type === 'window:state') {
+      document.body.classList.toggle('is-maximized', !!data.maximized);
+      return;
+    }
     if (data.type === 'clipboard') {
       const cb = state.pendingClipboard;
       state.pendingClipboard = null;
@@ -438,12 +460,17 @@
       resolveRpc(data);
       return;
     }
+    if (data.type === 'accountCookie') {
+      resolveRpc(data);
+      return;
+    }
     if (data.type === 'accounts') {
       state.accounts = Array.isArray(data.accounts) ? data.accounts : [];
       state.accountsLoaded = true;
       pruneAccountSelection();
       resolveRpc(data);
       if (state.view === 'instances') renderInstances();
+      if (state.view === 'accounts') renderAccounts();
       return;
     }
     if (data.type === 'accountOp') {
@@ -458,6 +485,7 @@
         else toast('Accounts', data.error || 'Could not launch accounts', 'error');
       }
       if (state.view === 'instances') renderInstances();
+      if (state.view === 'accounts') renderAccounts();
       return;
     }
     if (data.type === 'emulatorConfig') {
@@ -894,7 +922,7 @@
     updateInjectUI();
     renderSidebar();
     if (state.view === 'instances') renderInstances();
-    if (state.view === 'settings' && state.settingsSection === 5) maybeRerenderSettings();
+    if (state.view === 'settings' && SETTINGS_TABS[state.settingsSection] && SETTINGS_TABS[state.settingsSection].id === 'emulator') maybeRerenderSettings();
   }
 
   function updateInjectUI() {
@@ -1152,7 +1180,7 @@
   // -----------------------------------------------------------------------
   // Navigation / window chrome
   // -----------------------------------------------------------------------
-  const views = ['editor', 'output', 'scripts', 'explorer', 'settings', 'instances'];
+  const views = ['editor', 'output', 'scripts', 'explorer', 'accounts', 'settings', 'instances'];
 
   function navigate(view) {
     if (!views.includes(view)) return;
@@ -1166,10 +1194,10 @@
     closeMenus();
     updateNavPill();
     if (view === 'editor') {
-      $('statusPos').textContent = 'Ln ' + state.cursorLine() + ', Col ' + state.cursorCol() + '  •  UTF-8';
+      setStatusPos = 'Ln ' + state.cursorLine() + ', Col ' + state.cursorCol() + '  •  UTF-8';
       if (state.monaco) setTimeout(() => { state.monaco.layout(); }, 0);
     } else {
-      $('statusPos').textContent = '';
+      setStatusPos = '';
     }
     if (view === 'output') { buildOutputView(); renderLogs(); }
     if (view === 'scripts') {
@@ -1178,6 +1206,10 @@
       else renderBrowser();
     }
     if (view === 'explorer') { buildExplorerView(); renderExplorer(); }
+    if (view === 'accounts') {
+      renderAccounts();
+      if (host) rpc('accounts:list');
+    }
     if (view === 'settings') {
       renderSettings();
       const settingsTab = SETTINGS_TABS[state.settingsSection];
@@ -1199,26 +1231,43 @@
     pill.style.left = active.offsetLeft + 'px';
     pill.style.width = active.offsetWidth + 'px';
   }
-
   state.cursorLine = () => state.cursor ? state.cursor.line : 1;
   state.cursorCol = () => state.cursor ? state.cursor.col : 1;
   state.cursor = { line: 1, col: 1 };
 
-  function initShell() {
-    document.querySelectorAll('.nav-item').forEach((btn) => {
-      btn.addEventListener('click', () => navigate(btn.dataset.view));
-    });
-    $('winMin').addEventListener('click', () => post({ type: 'window:minimize' }));
-    $('winClose').addEventListener('click', () => post({ type: 'window:close' }));
+  function initTitlebar() {
     const topbar = $('topbar');
+    const minBtn = $('winMin'), maxBtn = $('winMax'), closeBtn = $('winClose');
+    if (minBtn) minBtn.addEventListener('click', () => post({ type: 'window:minimize' }));
+    if (maxBtn) maxBtn.addEventListener('click', () => post({ type: 'window:maximize' }));
+    if (closeBtn) closeBtn.addEventListener('click', () => post({ type: 'window:close' }));
+    // Resize strips for the frameless window (native sizing loop via host).
+    ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].forEach((edge) => {
+      const grip = document.createElement('div');
+      grip.className = 'resize-edge ' + edge;
+      grip.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        post({ type: 'window:resize', edge });
+      });
+      document.body.appendChild(grip);
+    });
+    if (!topbar) return;
+    const onControl = (e) => !!e.target.closest('.win-btn, .nav-item, button, input, a');
     topbar.addEventListener('mousedown', (e) => {
-      if (e.button !== 0) return;
-      if (e.target.closest('button') || e.target.closest('.nav')) return;
+      if (e.button !== 0 || onControl(e)) return;
       post({ type: 'window:drag' });
     });
     topbar.addEventListener('dblclick', (e) => {
-      if (e.target.closest('button') || e.target.closest('.nav')) return;
+      if (onControl(e)) return;
       post({ type: 'window:maximize' });
+    });
+  }
+
+  function initShell() {
+    initTitlebar();
+    document.querySelectorAll('.nav-item').forEach((btn) => {
+      btn.addEventListener('click', () => navigate(btn.dataset.view));
     });
     window.addEventListener('resize', () => { updateNavPill(); if (state.monaco) state.monaco.layout(); });
     document.addEventListener('mousedown', (e) => {
@@ -1488,7 +1537,7 @@
       onCursor: (line, col) => {
         state.cursor = { line, col };
         if (state.view === 'editor')
-          $('statusPos').textContent = 'Ln ' + line + ', Col ' + col + '  •  UTF-8';
+          setStatusPos = 'Ln ' + line + ', Col ' + col + '  •  UTF-8';
       },
     }).then((ctrl) => {
       state.monaco = ctrl;
@@ -2114,6 +2163,7 @@
   // -----------------------------------------------------------------------
   const SETTINGS_TABS = [
     { id: 'interface', title: 'Interface', subtitle: 'Overlay, keybind and diagnostic options', icon: 'settings' },
+    { id: 'appearance', title: 'Appearance', subtitle: 'Theme colours and ASCII backdrop', icon: 'mark' },
     { id: 'performance', title: 'Performance', subtitle: 'FPS cap, AFK rendering and server tools', icon: 'pulse' },
     { id: 'saveinstance', title: 'SaveInstance', subtitle: 'Save place defaults, filters and performance', icon: 'save' },
     { id: 'autoexec', title: 'Auto-Exec', subtitle: 'Global and per-place auto-exec scripts', icon: 'play' },
@@ -2126,6 +2176,7 @@
 
   const SETTINGS_ICONS = {
     settings: si('settings'),
+    mark: si('mark'),
     pulse: si('pulse'),
     save: si('save'),
     play: si('play'),
@@ -2205,6 +2256,32 @@
         infoRow('MCP connection', mcpUp ? "Copy the 'claude mcp add' command (contains your access token)" : 'Turn on the MCP server first',
           '<button class="browser-btn" data-action="mcp-copy"' + (mcpUp ? '' : ' disabled') + '>Copy command</button>') +
         toggleRow('logs', 'Diagnostic logs', 'Write diagnostic logs to disk') +
+        '</div>';
+    } else if (tab.id === 'appearance') {
+      const themes = window.OrionThemes ? window.OrionThemes.list() : [];
+      const currentName = window.OrionThemes ? window.OrionThemes.currentName() : 'Dark';
+      const effect = state.settings.asciiEffect || 'Swell';
+      html += '<div class="section-label">THEME COLOURS</div><div class="theme-grid">' +
+        themes.map((t) =>
+          '<button class="theme-card' + (t.name === currentName ? ' active' : '') + '" data-theme="' + esc(t.name) + '" title="' + esc(t.name) + '">' +
+            '<span class="theme-swatch" style="background:#' + t.bg + '">' +
+              '<span class="theme-swatch-bar" style="background:#' + t.raised + '"></span>' +
+              '<span class="theme-swatch-line" style="background:#' + t.text + '"></span>' +
+              '<span class="theme-swatch-line dim" style="background:#' + t.muted + '"></span>' +
+              '<span class="theme-swatch-accent" style="background:#' + t.accent + '"></span>' +
+            '</span>' +
+            '<span class="theme-meta"><span class="theme-name">' + esc(t.name) + '</span>' +
+            '<span class="theme-kind">' + (t.light ? 'Light' : 'Dark') + '</span></span>' +
+          '</button>').join('') +
+        '</div>' +
+        '<div class="section-label">ASCII BACKDROP</div><div class="settings-card">' +
+        infoRow('ASCII field', 'Halftone dot grid drawn behind the panels, tinted by the active theme',
+          '<button class="browser-btn" data-action="ascii-effect">' + esc(effect) + ' ▾</button>') +
+        toggleRow('blurBg', 'Blur background', 'Soften the ASCII backdrop, like SUQUI') +
+        (state.settings.blurBg === false ? '' :
+          '<div class="row"><div class="row-info"><div class="row-title">Blur radius</div><div class="row-desc">Strength of the background blur (SUQUI uses 8)</div></div>' +
+          '<div class="row-actions"><input type="range" class="slider" data-blurrange min="0" max="12" value="' + Number(state.settings.blurRadius == null ? 4 : state.settings.blurRadius) + '">' +
+          '<span class="slider-value" data-blurval>' + Number(state.settings.blurRadius == null ? 4 : state.settings.blurRadius) + ' px</span></div></div>') +
         '</div>';
     } else if (tab.id === 'performance') {
       const fpsDesc = state.fpsCap === 0 ? 'Current target: Uncapped' : 'Current target: ' + state.fpsCap + ' FPS';
@@ -2382,7 +2459,7 @@
     } else if (tab.id === 'about') {
       const ver = state.version || '1.5.6';
       html += '<div class="section-label">ABOUT</div><div class="settings-card padded">' +
-        '<div class="about-hero"><div class="about-mark" style="background:transparent;padding:0"><img class="about-mark-img" src="vendor/icons/orion_mark.png" alt="Orion"></div><div><div class="about-title">Orion v' + esc(ver) + '</div>' +
+        '<div class="about-hero"><div class="about-mark" style="background:transparent;padding:0"><img class="about-mark-img" src="vendor/icons/orion_logo.png" alt="Orion"></div><div><div class="about-title">Orion v' + esc(ver) + '</div>' +
         '<div class="about-sub">Built for the Roblox client</div></div></div>' +
         '<div class="about-row"><span class="k">Version</span><span class="v">v' + esc(ver) + '</span></div>' +
         '<div class="about-row"><span class="k">Target Roblox build</span><span class="v">version-c1f9d027352b4852</span></div>' +
@@ -2421,10 +2498,18 @@
         if (tabDef && tabDef.id === 'emulator') refreshEmulatorSettings();
         return;
       }
+      const themeBtn = e.target.closest('[data-theme]');
+      if (themeBtn) {
+        applyThemeByName(themeBtn.dataset.theme);
+        persistSoon();
+        renderSettingsContent();
+        return;
+      }
       const setting = e.target.closest('[data-setting]');
       if (setting) {
         const key = setting.dataset.setting;
         state.settings[key] = !state.settings[key];
+        if (key === 'blurBg') applyBgBlur();
         handleSettingChanged(key);
         renderSettingsContent();
         persistSoon();
@@ -2502,6 +2587,16 @@
         syncSaveInstanceSoon();
         return;
       }
+      const blurRange = e.target.closest('[data-blurrange]');
+      if (blurRange) {
+        const val = Number(blurRange.value);
+        state.settings.blurRadius = val;
+        applyBgBlur();
+        const label = root.querySelector('[data-blurval]');
+        if (label) label.textContent = val + ' px';
+        persistSoon();
+        return;
+      }
       const range = e.target.closest('[data-sirange]');
       if (range) {
         const key = range.dataset.sirange;
@@ -2573,6 +2668,18 @@
   }
 
   function handleSettingsAction(action, el) {
+    if (action === 'ascii-effect') {
+      const effects = (window.OrionAscii && window.OrionAscii.EFFECTS) || ['Swell'];
+      const cur = Math.max(0, effects.indexOf(state.settings.asciiEffect || 'Swell'));
+      openDropdown(el, effects, cur, (idx) => {
+        const name = effects[idx];
+        state.settings.asciiEffect = name;
+        if (state.asciiBackdrop) state.asciiBackdrop.setMode(name);
+        persistSoon();
+        renderSettingsContent();
+      });
+      return;
+    }
     if (action === 'toggle-key') {
       state.listeningKey = true;
       renderSettingsContent();
@@ -2809,12 +2916,12 @@
   // Explorer
   // -----------------------------------------------------------------------
   const CLASS_COLORS = {
-    DataModel: '#60a5fa', Workspace: '#60a5fa', Players: '#4ac880', Lighting: '#f0be6e', ReplicatedStorage: '#60a5fa',
-    StarterGui: '#f0be6e', StarterPlayer: '#c084fc', SoundService: '#c084fc', TextChatService: '#60a5fa',
-    Folder: '#60a5fa', Part: '#a0a4b0', SpawnLocation: '#a0a4b0', Model: '#a0a4b0', Camera: '#f0be6e',
-    Player: '#4ac880', Backpack: '#60a5fa', PlayerGui: '#f0be6e', Humanoid: '#f0716c', Script: '#60a5fa',
-    LocalScript: '#60a5fa', ModuleScript: '#c084fc', RemoteEvent: '#c084fc', ScreenGui: '#f0be6e', Frame: '#f0be6e',
-    Atmosphere: '#60a5fa', BloomEffect: '#f0be6e', StarterCharacterScripts: '#60a5fa', StarterPlayerScripts: '#60a5fa',
+    DataModel: '#7FD4C9', Workspace: '#7FD4C9', Players: '#4ADE80', Lighting: '#F2B482', ReplicatedStorage: '#7FD4C9',
+    StarterGui: '#F2B482', StarterPlayer: '#C792EA', SoundService: '#C792EA', TextChatService: '#7FD4C9',
+    Folder: '#7FD4C9', Part: '#A99BB1', SpawnLocation: '#A99BB1', Model: '#A99BB1', Camera: '#F2B482',
+    Player: '#4ADE80', Backpack: '#7FD4C9', PlayerGui: '#F2B482', Humanoid: '#F87171', Script: '#C58BFB',
+    LocalScript: '#C58BFB', ModuleScript: '#C792EA', RemoteEvent: '#C792EA', ScreenGui: '#F2B482', Frame: '#F2B482',
+    Atmosphere: '#7FD4C9', BloomEffect: '#F2B482', StarterCharacterScripts: '#7FD4C9', StarterPlayerScripts: '#7FD4C9',
   };
   const CLASS_LETTERS = {
     DataModel: 'G', Workspace: 'W', Players: 'P', Lighting: 'L', ReplicatedStorage: 'R', StarterGui: 'S',
@@ -4237,6 +4344,7 @@
     }
     state.savingPid = pid;
     if (state.view === 'instances') renderInstances();
+    if (state.view === 'accounts') renderAccounts();
     rpc('accounts:save', {
       pid,
       username,
@@ -4249,6 +4357,7 @@
       if (res && res.ok) toast('Accounts', 'Saved account ' + username, 'success');
       else toast('Accounts', (res && res.error) || 'Could not save account', 'error');
       if (state.view === 'instances') renderInstances();
+      if (state.view === 'accounts') renderAccounts();
     });
   }
 
@@ -4258,6 +4367,7 @@
     if (!list.length) { toast('Accounts', 'Select at least one saved account', 'error'); return; }
     state.accountsBusy = true;
     if (state.view === 'instances') renderInstances();
+    if (state.view === 'accounts') renderAccounts();
     toast('Accounts', 'Launching ' + list.length + ' account' + (list.length > 1 ? 's' : '') + '...');
     rpc('accounts:launch', { ids: list }, 240000).then((res) => {
       state.accountsBusy = false;
@@ -4268,6 +4378,7 @@
         toast('Accounts', (res && res.error) || 'Could not launch accounts', 'error');
       }
       if (state.view === 'instances') renderInstances();
+      if (state.view === 'accounts') renderAccounts();
     });
   }
 
@@ -4276,6 +4387,192 @@
     rpc('accounts:delete', { accountId }, 15000).then((res) => {
       if (res && res.ok) toast('Accounts', 'Saved account deleted');
       else toast('Accounts', (res && res.error) || 'Could not delete saved account', 'error');
+      if (state.view === 'accounts') renderAccounts();
+    });
+  }
+
+  // -----------------------------------------------------------------------
+  // Accounts (SUQUI-style Accounts page) — glyphs from the Solar icon atlas
+  // -----------------------------------------------------------------------
+  const ACCOUNT_SI = {
+    globe: 'globe', copy: 'copy', trash: 'delete', refresh: 'refresh', user: 'mark', plus: 'plus', mutex: 'tree',
+  };  function ai(name) {
+    return si(ACCOUNT_SI[name] || name);
+  }
+
+  function formatLastUsed(savedAt) {
+    const ms = Number(savedAt || 0);
+    if (!ms) return '';
+    const diff = Math.max(0, Date.now() - ms);
+    const min = Math.floor(diff / 60000);
+    if (min < 1) return 'just now';
+    if (min < 60) return min + 'm ago';
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return hr + 'h ago';
+    const day = Math.floor(hr / 24);
+    if (day < 30) return day + 'd ago';
+    return new Date(ms).toLocaleDateString();
+  }
+
+  function renderAccounts() {
+    const root = $('view-accounts');
+    if (!root) return;
+    const accounts = Array.isArray(state.accounts) ? state.accounts : [];
+    const online = !!integ.bridgeOnline;
+    const statusText = online ? 'Ready' : 'Module required';
+    const statusKind = online ? 'green' : 'muted';
+
+    let html = '<div class="accounts-page"><div class="accounts-inner">';
+
+    // Header
+    html += '<div class="accounts-header">' +
+      '<div class="accounts-header-info">' +
+        '<h2 class="accounts-title">Accounts</h2>' +
+        '<div class="accounts-subtitle">Manage Roblox accounts and launch them side by side' +
+          ' <span class="accounts-sep">·</span> <span class="dot ' + statusKind + '"></span><span class="accounts-status">' + statusText + '</span></div>' +
+      '</div>' +
+      '<div class="accounts-header-actions">' +
+        '<button class="browser-btn" data-aaction="refresh"' + (state.accountsBusy ? ' disabled' : '') + '>' + ai('refresh') + '<span>Refresh</span></button>' +
+        '<button class="browser-btn primary" data-aaction="toggle-add">' + ai('plus') + '<span>Add account</span></button>' +
+      '</div>' +
+    '</div>';
+
+    // Add-account card
+    if (state.addAccountOpen) {
+      html += '<div class="accounts-section-gap"></div>' +
+        '<div class="accounts-card accounts-add-card">' +
+          '<div class="accounts-add-title">Log in with your browser (recommended)</div>' +
+          '<div class="accounts-add-desc">Opens a Roblox sign-in window so you can copy your account cookie. It gets its own session, so logging out in your browser won\'t break it.</div>' +
+          '<button class="browser-btn primary" data-aaction="browser-login"' + (state.addAccountBusy ? ' disabled' : '') + '>' + ai('globe') + '<span>Log in with browser</span></button>' +
+          '<div class="accounts-divider"></div>' +
+          '<div class="accounts-add-title">Or paste a cookie</div>' +
+          '<div class="accounts-add-desc">Paste the account\'s .ROBLOSECURITY value. Only add accounts you own; this is a full login.</div>' +
+          '<textarea class="accounts-cookie-input" data-acookie placeholder=".ROBLOSECURITY=..." spellcheck="false" rows="2"></textarea>' +
+          (state.addAccountError ? '<div class="accounts-error">' + esc(state.addAccountError) + '</div>' : '') +
+          '<div class="accounts-add-actions">' +
+            '<button class="browser-btn" data-aaction="toggle-add">Cancel</button>' +
+            '<button class="browser-btn primary" data-aaction="submit-cookie"' + (state.addAccountBusy ? ' disabled' : '') + '>' + (state.addAccountBusy ? 'Verifying...' : 'Verify &amp; save') + '</button>' +
+          '</div>' +
+        '</div>';
+    }
+
+    // Multi-instance
+    html += '<div class="accounts-section-label">MULTI-INSTANCE</div>' +
+      '<div class="accounts-card">' +
+        '<div class="accounts-row">' +
+          '<div class="accounts-row-icon">' + ai('mutex') + '</div>' +
+          '<div class="accounts-row-info">' +
+            '<div class="accounts-row-title">Mutex bypass</div>' +
+            '<div class="accounts-row-desc">Holds Roblox\'s singleton mutexes so several clients can run at once while launching saved accounts.</div>' +
+          '</div>' +
+          '<span class="accounts-badge">Managed by emulator</span>' +
+        '</div>' +
+      '</div>';
+
+    // Quick join
+    html += '<div class="accounts-section-label">QUICK JOIN (OPTIONAL)</div>' +
+      '<div class="accounts-card">' +
+        '<div class="accounts-two-col">' +
+          '<label class="accounts-field"><span>Place ID</span><input class="input" data-aquick="placeId" value="' + esc(state.quickJoin.placeId) + '" placeholder="e.g. 606849621" spellcheck="false"></label>' +
+          '<label class="accounts-field"><span>Job ID</span><input class="input" data-aquick="jobId" value="' + esc(state.quickJoin.jobId) + '" placeholder="Server instance ID" spellcheck="false"></label>' +
+        '</div>' +
+      '</div>';
+
+    // Saved accounts
+    html += '<div class="accounts-section-label">SAVED ACCOUNTS</div>';
+    if (!accounts.length) {
+      html += '<div class="accounts-card accounts-empty">' +
+        '<div class="accounts-empty-icon">' + ai('user') + '</div>' +
+        '<div class="accounts-empty-title">No accounts yet</div>' +
+        '<div class="accounts-empty-sub">Use Add account to log in with your browser or paste a cookie.</div>' +
+      '</div>';
+    } else {
+      html += '<div class="accounts-list">';
+      for (const acc of accounts) {
+        const accId = String(acc.id || '');
+        const uname = String(acc.username || 'Account');
+        const disp = String(acc.displayName || '');
+        const avatarUrl = String(acc.avatarUrl || '');
+        const initial = disp.trim().charAt(0).toUpperCase() || uname.trim().charAt(0).toUpperCase() || 'A';
+        const meta = [];
+        if (acc.userId) meta.push('ID ' + acc.userId);
+        meta.push('last used ' + (formatLastUsed(acc.savedAt) || 'unknown'));
+        if (acc.hasCookie === false) meta.push('Cookie missing');
+        html += '<div class="accounts-card account-card" data-account="' + esc(accId) + '">' +
+          '<span class="account-avatar">' +
+            (avatarUrl ? '<img src="' + esc(avatarUrl) + '" alt="" loading="lazy" onerror="this.remove()">' : '') +
+            '<span class="account-avatar-fallback">' + esc(initial) + '</span>' +
+          '</span>' +
+          '<div class="account-info">' +
+            '<div class="account-name-row"><span class="account-display" title="' + esc(disp || uname) + '">' + esc(disp || uname) + '</span>' +
+              (disp && disp.toLowerCase() !== uname.toLowerCase() ? '<span class="account-username">@' + esc(uname) + '</span>' : '') +
+            '</div>' +
+            '<div class="account-meta">' + esc(meta.join('  ·  ')) + '</div>' +
+          '</div>' +
+          '<div class="account-actions">' +
+            '<button class="browser-btn primary account-action-btn" data-aaction="launch" data-account="' + esc(accId) + '"' + (state.accountsBusy ? ' disabled' : '') + '>Launch</button>' +
+            '<button class="browser-btn icon-btn account-action-btn" data-aaction="copy-cookie" data-account="' + esc(accId) + '" title="Copy .ROBLOSECURITY cookie"' + (acc.hasCookie === false ? ' disabled' : '') + '>' + ai('copy') + '</button>' +
+            '<button class="browser-btn icon-btn account-action-btn" data-aaction="delete" data-account="' + esc(accId) + '" title="Remove account"' + (state.accountsBusy ? ' disabled' : '') + '>' + ai('trash') + '</button>' +
+          '</div>' +
+        '</div>';
+      }
+      html += '</div>';
+    }
+    html += '</div></div>';
+    root.innerHTML = html;
+
+    const cookieBox = root.querySelector('[data-acookie]');
+    if (cookieBox && state.accountCookie) cookieBox.value = state.accountCookie;
+
+    root.querySelectorAll('[data-acookie]').forEach((el) => {
+      el.addEventListener('input', () => { state.accountCookie = el.value; });
+    });
+    root.querySelectorAll('[data-aquick]').forEach((el) => {
+      el.addEventListener('input', () => { state.quickJoin[el.dataset.aquick] = el.value; });
+    });
+    root.querySelectorAll('[data-aaction]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const action = btn.dataset.aaction;
+        const accountId = btn.dataset.account;
+        if (action === 'refresh') {
+          if (host) rpc('accounts:list');
+        } else if (action === 'toggle-add') {
+          state.addAccountOpen = !state.addAccountOpen;
+          state.addAccountError = '';
+          renderAccounts();
+        } else if (action === 'browser-login') {
+          if (!host) { toast('Accounts', 'Host is not connected', 'error'); return; }
+          post({ type: 'browser:open', url: 'https://www.roblox.com/login' });
+          toast('Accounts', 'Roblox sign-in opened in your browser — copy the .ROBLOSECURITY cookie and paste it below');
+        } else if (action === 'submit-cookie') {
+          const cookie = String(state.accountCookie || '').trim();
+          if (!cookie) { state.addAccountError = 'Paste a .ROBLOSECURITY cookie first.'; renderAccounts(); return; }
+          state.addAccountBusy = true;
+          state.addAccountError = '';
+          renderAccounts();
+          rpc('accounts:add-cookie', { cookie }, 25000).then((res) => {
+            state.addAccountBusy = false;
+            if (res && res.ok) {
+              state.accountCookie = '';
+              state.addAccountOpen = false;
+              toast('Accounts', 'Added account ' + (res.username || ''), 'success');
+            } else {
+              state.addAccountError = (res && res.error) || 'Could not verify cookie';
+            }
+            renderAccounts();
+          });
+        } else if (action === 'launch') {
+          launchAccounts([accountId]);
+        } else if (action === 'delete') {
+          deleteSavedAccount(accountId);
+        } else if (action === 'copy-cookie') {
+          if (!host) return;
+          rpc('accounts:copy-cookie', { accountId }, 10000).then((res) => {
+            if (res && res.ok && res.cookie) copyText(res.cookie, 'Accounts', 'Copied .ROBLOSECURITY cookie');
+            else toast('Accounts', (res && res.error) || 'Could not read cookie', 'error');
+          });
+        }
+      });
     });
   }
 
@@ -4297,7 +4594,7 @@
     const emuWarn = emuAttachBlocked ? emulatorInstallWarning() : '';
     const emuWarnTitle = emuModuleMissing ? 'Module.dll not found - attach disabled' : 'Emulator not installed - attach disabled';
     const modeLabels = { All: 'All', Selected: 'Selected', Current: 'Current' };
-    const statusColors = { Success: '#ffffff', Failed: '#f87171', Queued: '#a1a1aa', Running: '#a1a1aa', Sending: '#a1a1aa', Pending: '#71717a' };
+    const statusColors = { Success: '#4ADE80', Failed: '#F87171', Queued: '#A99BB1', Running: '#C58BFB', Sending: '#A99BB1', Pending: '#6F6180' };
 
     let html = '<div class="inst-head">' +
       '<span class="title">Instances</span>' +
@@ -4552,9 +4849,50 @@
   }
 
   // -----------------------------------------------------------------------
+  // Theme + ASCII backdrop (SUQUI AsciiScene: halftone dot grid at 12 fps)
+  // -----------------------------------------------------------------------
+  function applyThemeByName(name) {
+    if (!window.OrionThemes) return;
+    const t = window.OrionThemes.apply(name || 'Dark');
+    state.settings.theme = t.name;
+    if (window.OrionMonaco && window.OrionMonaco.setTheme) window.OrionMonaco.setTheme(t.monaco);
+    if (state.asciiBackdrop) state.asciiBackdrop.setInk(t.ink, t.light);
+  }
+
+  function applyBgBlur() {
+    const radius = state.settings.blurBg === false ? 0 : Math.max(0, Math.min(40, Number(state.settings.blurRadius) || 0));
+    document.documentElement.style.setProperty('--bg-blur', radius + 'px');
+  }
+
+  function initAsciiBackdrop() {
+    const shell = document.querySelector('.shell');
+    if (!shell || !window.OrionAscii) return;
+    let canvas = shell.querySelector('.ambient-canvas');
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      canvas.className = 'ambient-canvas';
+      canvas.setAttribute('aria-hidden', 'true');
+      const glow = shell.querySelector('.ambient-glow');
+      const layer = shell.querySelector('.ambient-layer');
+      if (layer) layer.appendChild(canvas);
+      else if (glow) glow.after(canvas);
+      else shell.insertBefore(canvas, shell.firstChild);
+    }
+    const t = window.OrionThemes ? window.OrionThemes.currentTheme() : null;
+    state.asciiBackdrop = window.OrionAscii.create(canvas, {
+      mode: state.settings.asciiEffect || 'Swell',
+      ink: t ? window.OrionThemes.ink(t) : { r: 220, g: 200, b: 255 },
+      light: t ? t.light : false,
+    });
+  }
+
+  // -----------------------------------------------------------------------
   // Init
   // -----------------------------------------------------------------------
   function init() {
+    applyThemeByName(state.settings.theme || 'Dark');
+    applyBgBlur();
+    initAsciiBackdrop();
     initShell();
     initEditorToolbar();
     initSidebar();
@@ -4565,7 +4903,7 @@
     renderSidebar();
     updateExecuteLabel();
     updateNavPill();
-    $('statusPos').textContent = 'Ln 1, Col 1  •  UTF-8';
+    setStatusPos('Ln 1, Col 1  •  UTF-8');
     renderLogs();
     initGameConsole();
     initMonacoEditor();
@@ -4578,16 +4916,40 @@
     // Refresh relative timestamps in explorer header while visible
     setInterval(() => { if (state.view === 'explorer') renderExplorerHeader(); }, 1000);
 
-    // Splash intro: brief animated loading screen, then fade out.
+    // Boot screen (SUQUI BootWindow layout): halftone field, progress bar, stage text.
     const splash = $('splash');
     if (splash) {
-      const statusEl = $('splashStatus');
-      setTimeout(() => { if (statusEl) statusEl.textContent = 'Loading interface'; }, 240);
-      setTimeout(() => { if (statusEl) statusEl.textContent = 'Ready'; }, 560);
+      const subtitle = $('bootSubtitle');
+      const heading = $('bootHeading');
+      const statusSub = $('bootStatusSub');
+      const stage = $('bootStage');
+      const fill = $('bootFill');
+      if (subtitle) subtitle.textContent = 'Orion for Windows   ·   version ' + (state.version || '1.5.6');
+      const bootCanvas = $('bootAscii');
+      if (bootCanvas && window.OrionAscii) {
+        window.OrionAscii.create(bootCanvas, {
+          mode: 'Swell', cell: 12, alpha: 0.10,
+          ink: { r: 255, g: 255, b: 255 }, light: false,
+        });
+      }
+      const steps = [
+        [160, 16, 'Preparing the interface'],
+        [420, 44, 'Loading editor assets'],
+        [700, 74, 'Starting services'],
+        [980, 100, 'Ready'],
+      ];
+      for (const [at, pct, label] of steps) {
+        setTimeout(() => {
+          if (fill) fill.style.width = pct + '%';
+          if (stage) stage.textContent = pct + '%';
+          if (statusSub) statusSub.textContent = label;
+          if (heading && pct === 100) heading.textContent = 'Orion is ready';
+        }, at);
+      }
       setTimeout(() => {
         splash.classList.add('hide');
-        setTimeout(() => splash.remove(), 560);
-      }, 950);
+        setTimeout(() => splash.remove(), 460);
+      }, 1220);
     }
   }
 
