@@ -457,13 +457,13 @@ bool BridgeRequest(const std::string& method, const json& params, json& result, 
 {
     if (!EmulatorReadyForAttach())
     {
-        error = "Attach is blocked: place Module.dll and the emulator DLL next to OrionUI.exe and wait for the emulator to be installed (close Roblox if it is running).";
+        error = "Failed to attach, wait  for emulator";
         return false;
     }
     json reg;
     if (!FindBridgeRegistration(reg))
     {
-        error = "Orion bridge is not available (launch Roblox through the emulator)";
+    error = "Communicanion failed !!";
         return false;
     }
     const int port = reg.value("port", 0);
@@ -619,9 +619,6 @@ std::string UrlEncodeComponent(const std::string& value)
     }
     return out;
 }
-
-// HTTPS GET through WinHTTP (used for ScriptBlox so the browser works without
-// injecting the module into Roblox).
 bool WinHttpHttpsRequest(const wchar_t* method, const std::wstring& hostName, const std::wstring& path,
                          const std::string& body, const wchar_t* extraHeaders, std::string& response, std::string& error)
 {
@@ -714,10 +711,6 @@ bool WinHttpPostJsonHttps(const std::wstring& hostName, const std::wstring& path
 {
     return WinHttpHttpsRequest(L"POST", hostName, path, body, L"Content-Type: application/json\r\n", response, error);
 }
-
-// ---------------------------------------------------------------------------
-// External LocalPlayer finder (reads Roblox memory using Orion offsets)
-// ---------------------------------------------------------------------------
 struct ExternalClientIdentity
 {
     std::string username;
@@ -954,9 +947,6 @@ struct CachedClientIdentity
 
 std::mutex g_clientIdentityMutex;
 std::unordered_map<DWORD, CachedClientIdentity> g_clientIdentity;
-
-// Fallback for the Roblox home/menu screen (no LocalPlayer yet): the logged-in
-// account name/id are stored in Roblox's appStorage.json.
 bool ReadAppStorageAccount(std::string& username, std::string& displayName, uint64_t& userId)
 {
     std::error_code ec;
@@ -1006,7 +996,6 @@ void RefreshClientIdentityAsync(DWORD pid)
 {
     ExternalClientIdentity identity;
     bool has = ReadExternalClientIdentity(pid, identity);
-    // Guard against a mis-read UserId pointer; Roblox user ids are well below 1e12.
     if (has && (identity.userId == 0 || identity.userId > 1000000000000ULL))
         identity.userId = 0;
     ExternalClientIdentity account;
@@ -1021,7 +1010,6 @@ void RefreshClientIdentityAsync(DWORD pid)
     }
     else if (hasAccount && account.username == identity.username)
     {
-        // Same logged-in account: appStorage has the authoritative UserId/DisplayName.
         if (account.userId)
             identity.userId = account.userId;
         if (identity.displayName.empty() && !account.displayName.empty())
@@ -1104,10 +1092,6 @@ json ClientIdentityForPid(DWORD pid)
         std::thread([pid]() { RefreshClientIdentityAsync(pid); }).detach();
     return out;
 }
-
-// ---------------------------------------------------------------------------
-// Saved accounts (cookie jars copied from RobloxCookies.dat)
-// ---------------------------------------------------------------------------
 fs::path AccountsFolder()
 {
     return LocalAppData() / L"Orion" / L"accounts";
@@ -1942,10 +1926,6 @@ fs::path FindRobloxInstallTargetFolder()
     }
     return best;
 }
-
-// Must be called with g_emulatorMutex held. Installs the embedded emulator DLL
-// over the target Roblox version folder when needed. If Roblox is already
-// running and the DLL differs, the install is blocked with a warning message.
 void EnsureEmulatorInstalledLocked()
 {
     EmuInstallInfo info;
@@ -1953,7 +1933,7 @@ void EnsureEmulatorInstalledLocked()
     if (info.folder.empty())
     {
         info.blocked = true;
-        info.message = "Roblox installation was not found. Install Roblox first; attach is disabled until the emulator is installed.";
+        info.message = "Roblox is not installed ";
         g_emuInstall = info;
         return;
     }
@@ -1963,7 +1943,7 @@ void EnsureEmulatorInstalledLocked()
     if (bytes.empty())
     {
         info.blocked = true;
-        info.message = "Emulator DLL was not found next to OrionUI.exe. Place RobloxPlayerBeta.dll (or Emulator.dll) beside OrionUI.exe, then restart the UI.";
+        info.message = "Emulator module was not found";
         g_emuInstall = info;
         return;
     }
@@ -1972,7 +1952,6 @@ void EnsureEmulatorInstalledLocked()
     const int64_t stamp = exists
                               ? static_cast<int64_t>(fs::last_write_time(info.dllPath, ec).time_since_epoch().count())
                               : 0;
-    // Fast path: the target is still the emulator we already verified.
     if (g_emuInstall.installed && g_emuInstall.dllPath == info.dllPath && g_emuInstall.dllStamp == stamp && exists)
     {
         info.installed = true;
@@ -1996,7 +1975,6 @@ void EnsureEmulatorInstalledLocked()
         g_emuInstall = info;
         return;
     }
-    // Preserve the stock Roblox DLL once before the first replacement.
     if (exists && !IsEmulatorDllFile(info.dllPath))
     {
         const fs::path backupDir = LocalAppData() / L"Orion" / L"emulator-backup" / info.folder.filename();
@@ -2008,7 +1986,7 @@ void EnsureEmulatorInstalledLocked()
     if (!WriteFileBytes(temp, bytes.data(), bytes.size()))
     {
         info.blocked = true;
-        info.message = "Could not write the emulator DLL into the Roblox version folder. Attach is disabled until the emulator is installed.";
+        info.message = "FAILED TO WRITE !!";
         g_emuInstall = info;
         return;
     }
@@ -2019,7 +1997,7 @@ void EnsureEmulatorInstalledLocked()
         fs::remove(temp, removeEc);
         info.blocked = true;
         info.message = "RobloxPlayerBeta.dll could not be replaced (error " + std::to_string(error) +
-                       "). Close Roblox completely and restart OrionUI; attach is disabled until the emulator is installed.";
+                       "). Close Roblox completely and restart this UI";
         g_emuInstall = info;
         return;
     }
@@ -2027,7 +2005,7 @@ void EnsureEmulatorInstalledLocked()
     if (!info.installed)
     {
         info.blocked = true;
-        info.message = "Emulator DLL verification failed after installation. Attach is disabled.";
+        info.message = "Failed to verify !!";
         g_emuInstall = info;
         return;
     }
@@ -2185,9 +2163,6 @@ void EnsureEmuIniDefaults(EmuIniFile& ini)
     if (!GetEmuIniValue(ini, "hwid_seed", seed))
         SetEmuIniValue(ini, "hwid_seed", "auto");
 }
-
-// Must be called with g_emulatorMutex held. Installs/updates the emulator in
-// the Roblox version folder, deploys the module if needed and keeps emu.ini wired.
 void SyncEmulatorConfigLocked()
 {
     EnsureEmulatorInstalledLocked();
@@ -2231,9 +2206,6 @@ void EmulatorTick()
     std::lock_guard<std::mutex> lock(g_emulatorMutex);
     SyncEmulatorConfigLocked();
 }
-
-// Attach/inject/bridge are only permitted while the embedded emulator is the
-// DLL installed in the active Roblox version folder.
 bool EmulatorReadyForAttach()
 {
     std::lock_guard<std::mutex> lock(g_emulatorMutex);
@@ -2372,8 +2344,6 @@ void HandleWebMessage(const std::string& raw)
     }
     else if (type == "window:resize")
     {
-        // Web edge handles forward to the native sizing loop (frameless window
-        // has no non-client border of its own).
         const std::string edge = msg.value("edge", std::string{});
         UINT hit = 0;
         if (edge == "n") hit = HTTOP;
@@ -2455,7 +2425,7 @@ void HandleWebMessage(const std::string& raw)
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = App().hwnd;
         ofn.lpstrInitialDir = initialDir.c_str();
-        ofn.lpstrFilter = L"All files (*.*)\0*.*\0Lua scripts (*.lua;*.luau)\0*.lua;*.luau\0";
+        ofn.lpstrFilter = L"All files (*.*)\0*.*\0Luau scripts (*.lua;*.luau)\0*.lua;*.luau\0";
         ofn.lpstrFile = file;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
@@ -2574,11 +2544,6 @@ void HandleWebMessage(const std::string& raw)
                                             {"message", "Orion is already injected in this process"}});
                 return;
             }
-            // Module.dll is normally loaded from Versions\Orion; when another
-            // Roblox process already has that file mapped the overwrite fails,
-            // so the helper falls back to sibling folders. MainThread derives
-            // the shared data root as <parent of module dir>\Orion, so every
-            // sibling folder under Versions still resolves to Versions\Orion.
             const fs::path modulePath = OrionModulePath();
             if (modulePath.empty())
             {
@@ -2586,9 +2551,6 @@ void HandleWebMessage(const std::string& raw)
                     json{{"type", "injectResult"}, {"ok", false}, {"message", "Could not extract embedded module files"}});
                 return;
             }
-            // Tell the module it was injected by the external UI: it keeps the
-            // internal main panel hidden but still renders notifications and
-            // explorer gizmos. The module consumes and deletes this marker.
             {
                 std::error_code flagEc;
                 const fs::path flagDir = LocalAppData() / L"Orion";
@@ -2661,7 +2623,7 @@ void HandleWebMessage(const std::string& raw)
         bool ok = false;
         std::string error;
         if (!ValidEmuSeedValue(seed))
-            error = "Invalid HWID profile (use auto, 0xHEX or up to 32 name characters)";
+            error = "Invalid profile, use auto";
         else
             ok = SetEmulatorIniSetting("hwid_seed", seed);
         if (!ok && error.empty())
@@ -3030,8 +2992,6 @@ void InitializeWebView()
                                         }
                                         controller->AddRef();
                                         App().controller = controller;
-                                        // Match WebView2's default background to the Dark shell so
-                                        // there is never a white flash before the page paints.
                                         Microsoft::WRL::ComPtr<ICoreWebView2Controller2> controller2;
                                         if (SUCCEEDED(controller->QueryInterface(IID_PPV_ARGS(&controller2))) && controller2)
                                         {
@@ -3075,7 +3035,7 @@ void InitializeWebView()
                                     }));
             }));
     if (FAILED(hr))
-        FailWebView(L"WebView2 runtime could not be started.");
+        FailWebView(L"WebView init failed");
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -3152,7 +3112,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             }
             const double targetX = static_cast<double>(drag.startWindow.x) + (cursor.x - drag.startCursor.x);
             const double targetY = static_cast<double>(drag.startWindow.y) + (cursor.y - drag.startCursor.y);
-            // Slight trailing ease so the window glides after the cursor.
             constexpr double kFollow = 0.2;
             drag.x += (targetX - drag.x) * kFollow;
             drag.y += (targetY - drag.y) * kFollow;
@@ -3166,14 +3125,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         }
         break;
     case WM_NCACTIVATE:
-        // Never let DefWindowProc paint a non-client frame on focus changes.
+//kill yourself
         return TRUE;
     case WM_ERASEBKGND:
     {
         HDC dc = reinterpret_cast<HDC>(wparam);
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        HBRUSH brush = CreateSolidBrush(RGB(8, 8, 8)); // matches the Dark shell colour
+        HBRUSH brush = CreateSolidBrush(RGB(8, 8, 8));
         if (brush)
         {
             FillRect(dc, &rc, brush);
@@ -3241,9 +3200,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     const int height = std::min(760, static_cast<int>(work.bottom - work.top) - 60);
     const int x = work.left + ((work.right - work.left) - width) / 2;
     const int y = work.top + ((work.bottom - work.top) - height) / 2;
-
-    // Frameless window: the web topbar is the title bar and the host paints no
-    // non-client frame. WM_NCCALCSIZE / WM_NCHITTEST keep the resize border alive.
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Orion", WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX |
                                                                  WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
                                 x, y, width, height, nullptr, nullptr, instance, nullptr);
@@ -3262,8 +3218,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
-    // Deploy the embedded module and pre-wire emu.ini for any installed
-    // RobloxPlayerBeta.dll emulator before the UI starts polling.
     OrionModulePath();
     EmulatorTick();
     InitializeWebView();
