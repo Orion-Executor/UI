@@ -18,6 +18,11 @@ IDR_WEB_ICON_LOGO RCDATA "web\\vendor\\icons\\orion_logo.png"
 IDR_WEB_ROBLOX_ICON_NAMES RCDATA "web\\vendor\\icons\\roblox_icon_names.js"
 IDR_WEB_APP_ICON RCDATA "web\\vendor\\icons\\orion_app_icon.png"
 
+IDR_WEB_LAUNCHER_ROBLOX RCDATA "web\\assets\\launchers\\roblox.ico"
+IDR_WEB_LAUNCHER_BLOXSTRAP RCDATA "web\\assets\\launchers\\bloxstrap.ico"
+IDR_WEB_LAUNCHER_FISHSTRAP RCDATA "web\\assets\\launchers\\fishstrap.ico"
+IDR_WEB_LAUNCHER_FROSTSTRAP RCDATA "web\\assets\\launchers\\froststrap.png"
+
 IDR_MONACO_LOADER RCDATA "web\\vendor\\monaco\\vs\\loader.min.js"
 IDR_MONACO_EDITOR_MAIN_JS RCDATA "web\\vendor\\monaco\\vs\\editor\\editor.main.js"
 IDR_MONACO_EDITOR_MAIN_CSS RCDATA "web\\vendor\\monaco\\vs\\editor\\editor.main.css"

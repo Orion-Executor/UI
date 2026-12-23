@@ -41,3 +41,6 @@ __pycache__/
 /OrionModule/
 /Emulator/
 /OrionUI.zip
+
+# Agent workspace data
+.workbuddy-ai/

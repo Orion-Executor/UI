@@ -47,7 +47,11 @@
 
       <nav class="nav" id="nav">
         <div class="nav-pill" id="navPill"></div>
-        <button class="nav-item active" data-view="editor">
+        <button class="nav-item active" data-view="home">
+          <span class="si si-home"></span>
+          <span>Home</span>
+        </button>
+        <button class="nav-item" data-view="editor">
           <span class="si si-code"></span>
           <span>Editor</span>
         </button>
@@ -101,7 +105,8 @@
       </aside>
 
       <main class="app-main" id="main">
-        <section id="view-editor" class="view active">
+        <section id="view-home" class="view active"></section>
+        <section id="view-editor" class="view">
           <div id="tabstrip" class="tabstrip"></div>
           <div class="toolbar" id="editorToolbar">
             <button id="btnExecute" class="accent-btn">
@@ -129,11 +134,11 @@
               <span class="si si-clipboard"></span>
             </button>
             <div class="toolbar-spacer"></div>
-            <button id="injectBtn" class="inject-btn" title="Inject Module.dll into RobloxPlayerBeta.exe">
-              <span class="si si-plug si-14"></span>
-              <span id="injectLabel">Inject</span>
+            <button id="launchBtn" class="inject-btn" title="Launch Roblox through the emulator">
+              <span class="si si-play si-14"></span>
+              <span id="launchLabel">Launch</span>
             </button>
-            <span id="injectDot" class="status-dot" title="Injection status"></span>
+            <span id="launchDot" class="status-dot" title="Roblox status"></span>
           </div>
           <div class="editor-card">
             <div id="monaco"></div>
@@ -161,6 +166,7 @@
 
   </div>
 
+  <div id="setupModal" class="setup-overlay" hidden></div>
   <div id="floatingLayer"></div>
   <div id="toastRoot" class="toast-root"></div>
 

@@ -34,6 +34,9 @@
         scriptsFolder: state.scriptsFolder,
         blockedServices: [...state.blocklist.blockedServices],
         blockedFunctions: [...state.blocklist.blockedFunctions],
+        lastPlaceId: state.lastPlaceId || 0,
+        activity: state.activity || {},
+        recentGames: state.recentGames || [],
       }));
     } catch (_) {}
     // Persist editor tabs to the shared tabs.json used by the module.
@@ -50,7 +53,15 @@
   // State
   // -----------------------------------------------------------------------
   const state = {
-    view: 'editor',
+    view: 'home',
+    lastPlaceId: 0,
+    activity: {},
+    recentGames: [],
+    gameInfo: {},
+    homeThumb: {},
+    homeReleases: null,
+    homeReleasesAt: 0,
+    homeReleasesLoading: false,
     tabs: [{ name: 'Untitled tab', content: 'print("Orion ready")' }],
     activeTab: 0,
     tabCounter: 1,
@@ -93,6 +104,10 @@
     fpsCap: 0,
     disable3d: false,
     updateStatus: 'Up to date',
+    setup: {
+      open: false, step: 'pick', folders: [], selected: '', loading: false,
+      emuState: 'idle', modState: 'idle', emuMsg: '', modMsg: '', error: '', busy: false,
+    },
     settingsSection: 0,
     saveInstance: {
       useGameName: true,
@@ -229,6 +244,10 @@
           state.settings.blurVersion = 2;
         }
       }
+      if (saved.lastPlaceId) state.lastPlaceId = Number(saved.lastPlaceId) || 0;
+      if (saved.activity && typeof saved.activity === 'object') state.activity = saved.activity;
+      if (Array.isArray(saved.recentGames))
+        state.recentGames = saved.recentGames.filter((g) => g && Number(g.placeId) > 0).slice(0, 8);
       if (saved.saveInstance && typeof saved.saveInstance === 'object')
         Object.assign(state.saveInstance, saved.saveInstance);
       if (Array.isArray(saved.autoexecScripts) && saved.autoexecScripts.length)
@@ -278,7 +297,7 @@
   const SI_INDEX = {
     play: 0, code: 1, terminal: 2, settings: 3, delete: 4, clipboard: 5, copy: 6, plus: 7,
     stop: 8, close: 9, search: 10, refresh: 11, folder: 12, save: 13, plug: 14, globe: 15,
-    tree: 16, pulse: 17, minimize: 18, cursor: 19, move: 20, rotate: 21, scale: 22, mark: 23,
+    tree: 16, pulse: 17, minimize: 18, cursor: 19, move: 20, rotate: 21, scale: 22, mark: 23, home: 24,
   };
   function si(name, extra) {
     const idx = SI_INDEX[name] != null ? SI_INDEX[name] : 0;
@@ -325,11 +344,13 @@
     emulatorSig: '',
     emulatorAttached: false,
     emulatorInstall: null,
+    emulatorUpdate: null,
+    emulatorCheckBusy: false,
+    emulatorInstallBusy: false,
     emulatorWarned: '',
     procs: [],
     procsSig: '',
-    injecting: false,
-    injectingPid: 0,
+    seenPlaces: new Set(),
     announcedBatches: new Set(),
     batchesSeeded: false,
     seenInstances: new Set(),
@@ -340,6 +361,12 @@
     saveTimer: null,
     timers: {},
     toggleKeyVk: 45,
+    autoUpdateChecked: false,
+    emuAutoInstallTried: false,
+    setupPrompted: false,
+    emuChecked: false,
+    moduleChecked: false,
+    launching: false,
   };
 
   const rpcPending = new Map();
@@ -401,10 +428,34 @@
       if (cb) cb(data.text || '');
       return;
     }
+    if (data.type === 'thumbResult') { resolveRpc(data); return; }
+    if (data.type === 'gameInfo') { resolveRpc(data); return; }
+    if (data.type === 'emulatorFolders') { resolveRpc(data); return; }
+    if (data.type === 'moduleUpdate') {
+      resolveRpc(data);
+      handleModuleUpdateEvent(data);
+      return;
+    }
+    if (data.type === 'emulatorUpdate') {
+      resolveRpc(data);
+      handleEmulatorUpdateEvent(data);
+      return;
+    }
     if (data.type === 'fileOpened') { openTab(data.name || 'Untitled.lua', data.content || ''); return; }
     if (data.type === 'fileSaved') { toast('Editor', 'Saved ' + (data.name || '')); return; }
     if (data.type === 'procs') {
       integ.procs = Array.isArray(data.processes) ? data.processes : [];
+      let recentChanged = false;
+      for (const p of integ.procs) {
+        const pid = p && p.placeId ? Number(p.placeId) || 0 : 0;
+        if (!pid) continue;
+        state.lastPlaceId = pid;
+        if (!integ.seenPlaces.has(pid)) {
+          integ.seenPlaces.add(pid);
+          if (noteRecentGame(pid, { touch: true })) recentChanged = true;
+        }
+      }
+      if (recentChanged && state.view === 'home') renderHome();
       resolveRpc(data);
       if (data.emulator) applyEmulatorInstall(data.emulator);
       if (data.bridge && !integ.bridgeOnline && !integ.connecting) tryBridgeConnect();
@@ -422,23 +473,7 @@
           if (nu) nu.scrollTop = top;
         }
       }
-      updateInjectUI();
-      return;
-    }
-    if (data.type === 'injectResult') {
-      integ.injecting = false;
-      integ.injectingPid = 0;
-      if (data.ok) {
-        toast('Injector', data.already ? 'Orion is already injected' : ('Injected into PID ' + data.pid), 'success');
-        probeBridge(6);
-      } else {
-        toast('Injector', data.message || 'Injection failed', 'error');
-        addGameConsoleNotice('error', 'Injection failed' + (data.message ? ' - ' + data.message : ''));
-      }
-      post({ type: 'procs', id: 0 });
-      renderSidebar();
-      if (state.view === 'instances') renderInstances();
-      updateInjectUI();
+      updateLaunchUI();
       return;
     }
     if (data.type === 'bridgeResult') {
@@ -489,6 +524,15 @@
       if (state.view === 'accounts') renderAccounts();
       return;
     }
+    if (data.type === 'emulatorLaunched') {
+      resolveRpc(data);
+      if (data.ok) toast('Emulator', 'Launching Roblox...', 'success');
+      else toast('Emulator', data.error || 'Could not launch Roblox', 'error');
+      integ.launching = false;
+      updateLaunchUI();
+      post({ type: 'procs', id: 0 });
+      return;
+    }
     if (data.type === 'emulatorConfig') {
       state.emulatorConfig = data;
       if (Array.isArray(data.flags)) {
@@ -505,6 +549,11 @@
       applyEmulatorInstall(data);
       resolveRpc(data);
       maybeRerenderSettings();
+      if (host) {
+        integ.emuChecked = true;
+        maybeOpenSetupPrompt();
+      }
+      if (state.view === 'home') renderHome();
       return;
     }
     if (data.type === 'tabsLoaded') {
@@ -577,13 +626,22 @@
         addGameConsoleNotice('system', 'Orion v' + (st && st.version ? st.version : '?') + ' bridge connected');
         startBridgePolls();
         syncBridgeData();
+        maybeAutoUpdate();
+        recordActivity('inject');
+        const selfPlaceId = Number(st && st.self && st.self.placeId) || 0;
+        if (selfPlaceId) {
+          state.lastPlaceId = selfPlaceId;
+          const fresh = !integ.seenPlaces.has(selfPlaceId);
+          integ.seenPlaces.add(selfPlaceId);
+          if (noteRecentGame(selfPlaceId, { touch: fresh }) && state.view === 'home') renderHome();
+        }
       }
       ok = true;
     } catch (_) {
       if (integ.bridgeOnline) setBridgeOffline('Orion bridge connection lost');
     } finally {
       integ.connecting = false;
-      updateInjectUI();
+      updateLaunchUI();
     }
     return ok;
   }
@@ -619,7 +677,7 @@
     renderSidebar();
     updateExecuteLabel();
     toast('Orion', msg || 'Orion bridge disconnected', 'error');
-    updateInjectUI();
+    updateLaunchUI();
   }
 
   function startBridgePolls() {
@@ -660,6 +718,7 @@
     integ.emulatorAttached = !!st.emulatorAttached;
     state.emulatorAttached = !!st.emulatorAttached;
     maybeRerenderSettings();
+    if (state.view === 'home') renderHome();
   }
 
   async function refreshBridgeState() {
@@ -920,112 +979,95 @@
     } else {
       integ.emulatorWarned = '';
     }
-    updateInjectUI();
+    updateLaunchUI();
     renderSidebar();
     if (state.view === 'instances') renderInstances();
     if (state.view === 'settings' && SETTINGS_TABS[state.settingsSection] && SETTINGS_TABS[state.settingsSection].id === 'emulator') maybeRerenderSettings();
+    if (state.view === 'home') renderHome();
   }
 
-  function updateInjectUI() {
-    const btn = $('injectBtn');
-    const label = $('injectLabel');
-    const dot = $('injectDot');
+  function updateLaunchUI() {
+    const btn = $('launchBtn');
+    const label = $('launchLabel');
+    const dot = $('launchDot');
     if (!btn || !label || !dot) return;
     const procs = Array.isArray(integ.procs) ? integ.procs.filter((p) => p && p.pid) : [];
-    const pending = procs.filter((p) => !p.injected);
-    const anyInjected = procs.some((p) => p.injected);
     btn.classList.remove('injected', 'busy', 'blocked');
     if (!host) {
       btn.disabled = true;
-      label.textContent = 'Inject';
+      label.textContent = 'Launch';
       dot.className = 'status-dot';
-      btn.title = 'Injector is only available in OrionUI.exe';
+      btn.title = 'Launch is only available in OrionUI.exe';
       return;
     }
     const emuInstall = integ.emulatorInstall;
     const moduleMissing = emuInstall && emuInstall.moduleAvailable === false;
     const emuBlocked = emuInstall && (emuInstall.blocked || !emuInstall.installed);
+    if (integ.launching) {
+      btn.disabled = true;
+      btn.classList.add('busy');
+      label.textContent = 'Launching...';
+      dot.className = 'status-dot ready';
+      btn.title = 'Launching Roblox...';
+      return;
+    }
     if (emuBlocked || moduleMissing) {
       btn.disabled = false;
       btn.classList.add('blocked');
-      label.textContent = moduleMissing ? 'Module required' : (emuInstall.blocked ? 'Emulator required' : 'Installing...');
+      label.textContent = 'Launch';
       dot.className = 'status-dot';
       btn.title = emulatorInstallWarning();
       dot.title = emulatorInstallWarning();
       return;
     }
-    if (integ.injecting) {
-      btn.disabled = true;
-      btn.classList.add('busy');
-      label.textContent = 'Injecting...';
-      dot.className = 'status-dot ready';
-      btn.title = 'Injecting Orion into Roblox...';
-      return;
-    }
     btn.disabled = false;
-    if (!procs.length) {
-      label.textContent = 'Inject';
-      dot.className = 'status-dot';
-      btn.title = 'RobloxPlayerBeta.exe is not running';
-      dot.title = 'Roblox is not running';
+    if (integ.bridgeOnline) {
+      btn.classList.add('injected');
+      label.textContent = 'Launch';
+      dot.className = 'status-dot injected';
+      btn.title = 'Launch another Roblox client (bridge connected)';
+      dot.title = 'Orion bridge connected';
       return;
     }
-    if (pending.length) {
-      label.textContent = anyInjected ? 'Inject (' + pending.length + ')' : 'Inject';
+    label.textContent = 'Launch';
+    if (procs.length) {
       dot.className = 'status-dot ready';
-      btn.title = 'Inject Orion into Roblox PID ' + pending[0].pid;
+      btn.title = 'Launch Roblox (client running, waiting for bridge)';
       dot.title = 'Roblox is running (' + procs.length + ' process' + (procs.length > 1 ? 'es' : '') + ')';
       return;
     }
-    btn.classList.add('injected');
-    label.textContent = integ.bridgeOnline ? 'Injected' : 'Starting...';
-    dot.className = 'status-dot ' + (integ.bridgeOnline ? 'injected' : 'ready');
-    btn.title = 'Orion is injected' + (integ.bridgeOnline ? ' and connected' : '; waiting for the bridge');
-    dot.title = integ.bridgeOnline ? 'Orion bridge connected' : 'Orion injected, bridge starting';
+    dot.className = 'status-dot';
+    btn.title = 'Launch Roblox through the emulator';
+    dot.title = 'Roblox is not running';
   }
 
-  function injectPid(pid) {
-    if (!host) return;
-    if (!emulatorAttachAllowed()) { toast('Emulator', emulatorInstallWarning(), 'error'); return; }
-    if (integ.injecting) { toast('Injector', 'An injection is already in progress'); return; }
-    const target = Number(pid || 0);
-    if (!target) { onInjectClick(); return; }
-    integ.injecting = true;
-    integ.injectingPid = target;
-    updateInjectUI();
-    renderSidebar();
-    if (state.view === 'instances') renderInstances();
-    post({ type: 'inject', pid: target });
-    setTimeout(() => {
-      if (integ.injecting) {
-        integ.injecting = false;
-        integ.injectingPid = 0;
-        updateInjectUI();
-        renderSidebar();
-        if (state.view === 'instances') renderInstances();
-      }
-    }, 30000);
-  }
-
-  function onInjectClick() {
-    if (!host || integ.injecting) return;
-    if (!emulatorAttachAllowed()) { toast('Emulator', emulatorInstallWarning(), 'error'); return; }
-    post({ type: 'procs', id: 0 });
-    const procs = Array.isArray(integ.procs) ? integ.procs.filter((p) => p && p.pid) : [];
-    if (!procs.length) { toast('Injector', 'RobloxPlayerBeta.exe is not running', 'error'); return; }
-    const pending = procs.filter((p) => !p.injected);
-    if (!pending.length) {
-      if (!integ.bridgeOnline) { toast('Orion', 'Orion is already injected; waiting for the bridge'); probeBridge(6); }
-      else toast('Orion', 'Orion is already injected');
+  function onLaunchClick() {
+    if (!host || integ.launching) return;
+    if (!emulatorAttachAllowed()) {
+      openSetupModal('pick');
+      const warn = emulatorInstallWarning();
+      if (warn) toast('Emulator', warn, 'error');
       return;
     }
-    injectPid(pending[0].pid);
+    integ.launching = true;
+    updateLaunchUI();
+    rpc('emulator:launch-roblox', {}, 15000).then((res) => {
+      integ.launching = false;
+      if (res && !res.ok) toast('Emulator', res.error || 'Could not launch Roblox', 'error');
+      updateLaunchUI();
+    }).catch((e) => {
+      integ.launching = false;
+      toast('Emulator', (e && e.message) || 'Could not launch Roblox', 'error');
+      updateLaunchUI();
+    });
+    setTimeout(() => { if (integ.launching) { integ.launching = false; updateLaunchUI(); } }, 6000);
   }
 
   function initIntegration() {
-    const btn = $('injectBtn');
-    if (btn) btn.addEventListener('click', onInjectClick);
-    if (!host) { updateInjectUI(); return; }
+    const btn = $('launchBtn');
+    if (btn) btn.addEventListener('click', onLaunchClick);
+    initSetupModal();
+    if (!host) { updateLaunchUI(); return; }
     // Live data replaces the demo state once the host is available.
     state.workspaceFiles = [];
     state.scriptsFolder = [];
@@ -1035,13 +1077,14 @@
     state.batches = [];
     state.autoexecScripts = [];
     renderSidebar();
-    updateInjectUI();
+    updateLaunchUI();
     rpc('tabs:load');
     rpc('fs:list', { kind: 'workspace' });
     rpc('fs:list', { kind: 'scripts' });
     rpc('accounts:list');
     rpc('emulator:state');
     rpc('procs');
+    maybeAutoUpdate();
     setInterval(() => { if (host) post({ type: 'procs', id: 0 }); }, 500);
     tryBridgeConnect();
   }
@@ -1181,7 +1224,7 @@
   // -----------------------------------------------------------------------
   // Navigation / window chrome
   // -----------------------------------------------------------------------
-  const views = ['editor', 'output', 'scripts', 'explorer', 'accounts', 'settings', 'instances'];
+  const views = ['home', 'editor', 'output', 'scripts', 'explorer', 'accounts', 'settings', 'instances'];
 
   function navigate(view) {
     if (!views.includes(view)) return;
@@ -1194,6 +1237,7 @@
     $('sidebar').classList.toggle('hidden', view !== 'editor');
     closeMenus();
     updateNavPill();
+    if (view === 'home') renderHome();
     if (view === 'editor') {
       setStatusPos = 'Ln ' + state.cursorLine() + ', Col ' + state.cursorCol() + '  •  UTF-8';
       if (state.monaco) setTimeout(() => { state.monaco.layout(); }, 0);
@@ -1267,6 +1311,7 @@
 
   function initShell() {
     initTitlebar();
+    bindHomeEvents();
     document.querySelectorAll('.nav-item').forEach((btn) => {
       btn.addEventListener('click', () => navigate(btn.dataset.view));
     });
@@ -1422,7 +1467,7 @@
   async function dispatchBridge(code, opts) {
     const o = opts || {};
     if (!integ.bridgeOnline) {
-      toast('Editor', 'Inject Orion into Roblox first', 'error');
+      toast('Editor', 'Launch Roblox to connect', 'error');
       return false;
     }
     const mode = o.mode || state.execMode;
@@ -1439,6 +1484,7 @@
     if (modeKey === 'selected') params.ids = o.ids;
     try {
       await bridgeCall('dispatch.exec', params, 30000);
+      recordActivity('exec');
       const targetLabel = modeKey === 'all' ? 'all targets' : (modeKey === 'selected' ? params.ids.length + ' selected target(s)' : 'current instance');
       addGameConsoleNotice('exec', 'Script executed \u2022 ' + targetLabel + ' \u2022 ' + code.length + ' bytes');
       if (o.toast !== false) toast('Editor', 'Script dispatched');
@@ -1448,7 +1494,7 @@
       const msg = String((e && e.message) || 'Execution failed');
       if (/No instances selected/i.test(msg)) { toast('Instances', 'No instances selected - select targets in Instances tab'); addGameConsoleNotice('error', 'Execution failed \u2022 no instances selected'); }
       else if (/No execution target/i.test(msg)) { toast('Editor', 'No execution target available'); addGameConsoleNotice('error', 'Execution failed \u2022 no execution target'); }
-      else if (/bridge is not available/i.test(msg)) { toast('Editor', 'Inject Orion into Roblox first', 'error'); }
+      else if (/bridge is not available/i.test(msg)) { toast('Editor', 'Launch Roblox to connect', 'error'); }
       else { toast('Editor', msg, 'error'); addGameConsoleNotice('error', 'Execution failed \u2022 ' + msg); }
       return false;
     }
@@ -1590,13 +1636,12 @@
       const label = username || (proc && proc.displayName) || (proc && proc.title) || 'Roblox';
       const avatarUrl = (proc && proc.avatarUrl) || '';
       const initial = String(label || 'R').trim().charAt(0).toUpperCase() || 'R';
-      const busy = integ.injecting && integ.injectingPid === row.pid;
-      const title = label + '  \u2022  PID ' + row.pid + '  \u2022  ' + (row.connected ? 'Connected - open Instances' : (row.injected ? 'Injected - waiting for bridge' : 'Click to inject'));
+      const title = label + '  \u2022  PID ' + row.pid + '  \u2022  ' + (row.connected ? 'Connected - open Instances' : (row.injected ? 'Connecting - open Instances' : 'Open Instances'));
       clientRowsHtml += '<div class="side-row client-row" data-client-pid="' + row.pid + '" title="' + esc(title) + '">' +
         '<span class="client-avatar sm">' + (avatarUrl ? '<img src="' + esc(avatarUrl) + '" alt="" loading="lazy" onerror="this.remove()">' : '') +
         '<span class="client-avatar-fallback">' + esc(initial) + '</span></span>' +
         '<span class="name">' + esc(label) + ' <span class="client-pid">#' + row.pid + '</span></span>' +
-        (busy ? '<span class="client-tag">...</span>' : (row.connected ? '<span class="client-tag ok">LIVE</span>' : (row.injected ? '<span class="client-tag">SYNC</span>' : '<span class="client-tag">INJECT</span>'))) +
+        (row.connected ? '<span class="client-tag ok">LIVE</span>' : (row.injected ? '<span class="client-tag">SYNC</span>' : '')) +
         '</div>';
     }
     html += sectionBox('clients', 'Clients', clients.length, clients.length ? clientRowsHtml : '<div class="side-empty">No clients found</div>');
@@ -1660,12 +1705,7 @@
       }
       const clientRow = e.target.closest('.client-row');
       if (clientRow) {
-        const pid = Number(clientRow.dataset.clientPid);
-        const proc = (integ.procs || []).find((p) => p.pid === pid);
-        const inst = state.instances.find((i) => i.pid === pid);
-        if (inst) { navigate('instances'); return; }
-        if (proc && !proc.injected) injectPid(pid);
-        else navigate('instances');
+        navigate('instances');
         return;
       }
       const row = e.target.closest('.side-row');
@@ -2439,10 +2479,53 @@
           '<pre class="emu-status">' + esc(String(integ.emulator.status)) + '</pre></div>';
       }
     } else if (tab.id === 'updates') {
-      html += '<div class="section-label">UPDATES</div><div class="settings-card">' +
-        toggleRow('autoUpdate', 'Auto-update', 'Automatically download new builds on startup') +
-        infoRow('Module update', state.updateStatus, '<button class="chip-btn" data-action="update-check">Check</button>') +
-        infoRow('Unload module', 'Detach and exit process', '<button class="chip-btn" data-action="unload">Unload</button>') +
+      const mu = integ.moduleUpdate || {};
+      const checking = !!integ.moduleCheckBusy || state.updateStatus === 'Checking...';
+      const installing = !!integ.moduleInstallBusy || state.updateStatus === 'Installing update...';
+      const curV = mu.currentVersion ? 'v' + mu.currentVersion : (state.version ? 'v' + state.version : 'unknown');
+      const latestV = mu.latestVersion ? 'v' + mu.latestVersion : '';
+      const avail = !!mu.available;
+      const statusText = state.updateStatus || mu.message || 'Up to date';
+      html += '<div class="section-label">UPDATES</div>' +
+        '<div class="settings-card padded">' +
+          '<div class="card-head-row" style="padding:0 0 10px"><div><div class="card-title">Module updater</div>' +
+          '<div class="card-desc">Checks GitHub releases and installs the latest Module.dll directly - no injection needed.</div></div>' +
+          '<span class="emu-badge' + (avail ? ' off' : ' idle') + '">' + (installing ? 'Installing' : (checking ? 'Checking' : (avail ? 'Update available' : 'Up to date'))) + '</span></div>' +
+          '<div class="about-row"><span class="k">Installed</span><span class="v">' + esc(curV) + '</span></div>' +
+          '<div class="about-row"><span class="k">Latest release</span><span class="v">' + esc(latestV || '-') + '</span></div>' +
+          '<div class="about-row"><span class="k">Status</span><span class="v">' + esc(statusText) + '</span></div>' +
+          '<div class="row-actions" style="margin-top:12px;gap:8px">' +
+            '<button class="chip-btn" data-action="update-check"' + (checking || installing ? ' disabled' : '') + '>' + si('refresh', 'si-12') + ' Check now</button>' +
+            (avail ? '<button class="chip-btn primary" data-action="update-install"' + (installing ? ' disabled' : '') + '>' + si('plug', 'si-12') + ' Install ' + esc(latestV) + '</button>' : '') +
+          '</div>' +
+        '</div>' +
+        (() => {
+          const eu = integ.emulatorUpdate || {};
+          const emuChecking = !!integ.emulatorCheckBusy;
+          const emuInstalling = !!integ.emulatorInstallBusy;
+          const emuCur = eu.currentVersion ? String(eu.currentVersion) : '';
+          const emuLatest = eu.latestVersion ? String(eu.latestVersion) : '';
+          const emuAvail = !!eu.available;
+          const emuMissing = !!eu.missing;
+          const emuBusy = emuChecking || emuInstalling;
+          const emuStatus = eu.message || eu.error || 'Not checked yet';
+          const emuBadge = emuInstalling ? 'Installing' : (emuChecking ? 'Checking' : (emuMissing ? 'Not installed' : (emuAvail ? 'Update available' : (eu.ok ? 'Up to date' : 'Unknown'))));
+          return '<div class="settings-card padded">' +
+            '<div class="card-head-row" style="padding:0 0 10px"><div><div class="card-title">Emulator updater</div>' +
+            '<div class="card-desc">Downloads the Orion emulator DLL from GitHub releases and deploys it into the selected Roblox version folder.</div></div>' +
+            '<span class="emu-badge' + (emuAvail ? ' off' : ' idle') + '">' + esc(emuBadge) + '</span></div>' +
+            '<div class="about-row"><span class="k">Installed</span><span class="v">' + esc(emuCur || 'unknown') + '</span></div>' +
+            '<div class="about-row"><span class="k">Latest release</span><span class="v">' + esc(emuLatest || '-') + '</span></div>' +
+            '<div class="about-row"><span class="k">Status</span><span class="v">' + esc(emuStatus) + '</span></div>' +
+            '<div class="row-actions" style="margin-top:12px;gap:8px">' +
+              '<button class="chip-btn" data-action="emu-update-check"' + (emuBusy ? ' disabled' : '') + '>' + si('refresh', 'si-12') + ' Check now</button>' +
+              (emuAvail ? '<button class="chip-btn primary" data-action="emu-update-install"' + (emuInstalling ? ' disabled' : '') + '>' + si('plug', 'si-12') + ' ' + (emuMissing ? 'Install' : 'Update') + (emuLatest ? ' ' + esc(emuLatest) : '') + '</button>' : '') +
+            '</div>' +
+          '</div>';
+        })() +
+        '<div class="settings-card">' +
+          toggleRow('autoUpdate', 'Auto-update', 'In-game module auto-apply; the host updater already checks and installs missing builds on startup') +
+          infoRow('Unload module', 'Detach and exit process', '<button class="chip-btn" data-action="unload">Unload</button>') +
         '</div>';
     } else if (tab.id === 'blocklist') {
       const bl = state.blocklist;
@@ -2657,7 +2740,7 @@
         });
       } else if (host) {
         state.settings[key] = !value;
-        toast('Settings', 'Inject Orion into Roblox first', 'error');
+        toast('Settings', 'Launch Roblox to connect', 'error');
         maybeRerenderSettings();
       } else {
         if (key === 'antiAfk') addLog('INFO', 'Interface', 'Anti-AFK ' + (value ? 'enabled' : 'disabled'));
@@ -2698,7 +2781,7 @@
         const cmd = 'claude mcp add --transport http orion http://127.0.0.1:38210/mcp --header "Authorization: Bearer orion-demo-token"';
         copyText(cmd, 'MCP', 'Copied the MCP setup command to the clipboard');
       } else {
-        toast('MCP', 'Inject Orion into Roblox first', 'error');
+        toast('MCP', 'Launch Roblox to connect', 'error');
       }
       return;
     }
@@ -2782,7 +2865,7 @@
       const selfInfo = integ.self || state.selfInfo || {};
       const placeId = isGame ? Number(selfInfo.placeId || 0) : 0;
       if (isGame && !placeId) { toast('AutoExec', 'PlaceId is not available yet', 'error'); return; }
-      if (!integ.bridgeOnline) { toast('AutoExec', 'Inject Orion into Roblox first', 'error'); return; }
+      if (!integ.bridgeOnline) { toast('AutoExec', 'Launch Roblox to connect', 'error'); return; }
       bridgeCall('autoexec.save', { name: tab.name, content: tab.content || '', placeId }, 10000).then((res) => {
         if (res && res.ok) {
           toast('AutoExec', isGame ? ('Saved to autoexec/' + placeId) : 'Saved to global autoexec');
@@ -2859,14 +2942,11 @@
       return;
     }
     if (action === 'update-check') {
+      if (host) { moduleCheckHost(false); return; }
       if (!integ.bridgeOnline) {
-        if (!host) {
-          state.updateStatus = 'Checking...';
-          renderSettingsContent();
-          setTimeout(() => { state.updateStatus = 'Up to date'; if (state.view === 'settings') renderSettingsContent(); }, 700);
-        } else {
-          toast('Updates', 'Inject Orion into Roblox first', 'error');
-        }
+        state.updateStatus = 'Checking...';
+        renderSettingsContent();
+        setTimeout(() => { state.updateStatus = 'Up to date'; if (state.view === 'settings') renderSettingsContent(); }, 700);
         return;
       }
       state.updateStatus = 'Checking...';
@@ -2876,10 +2956,33 @@
       }).catch((e) => { state.updateStatus = (e && e.message) || 'Update check failed'; maybeRerenderSettings(); });
       return;
     }
+    if (action === 'update-install') {
+      if (host) { moduleInstallHost(false); return; }
+      if (integ.bridgeOnline) {
+        state.updateStatus = 'Installing update...';
+        renderSettingsContent();
+        bridgeCall('updater.trigger', { apply: true }, 30000).then((res) => {
+          if (res) { integ.update = res; state.updateStatus = res.message || 'Updating...'; }
+          maybeRerenderSettings();
+          pollUpdater(0);
+        }).catch((e) => { state.updateStatus = (e && e.message) || 'Update failed'; maybeRerenderSettings(); });
+      }
+      return;
+    }
+    if (action === 'emu-update-check') {
+      if (host) { emulatorCheckHost(); return; }
+      toast('Emulator', 'Demo mode: emulator updater needs the desktop host');
+      return;
+    }
+    if (action === 'emu-update-install') {
+      if (host) { emulatorInstallHost(); return; }
+      toast('Emulator', 'Demo mode: emulator updater needs the desktop host');
+      return;
+    }
     if (action === 'unload') {
       if (!integ.bridgeOnline) {
         if (!host) toast('Module', 'Unload requested');
-        else toast('Module', 'Inject Orion into Roblox first', 'error');
+        else toast('Module', 'Launch Roblox to connect', 'error');
         return;
       }
       toast('Module', 'Unloading module...');
@@ -3104,7 +3207,7 @@
         openSaveInstanceWindow();
         return;
       }
-      if (!integ.bridgeOnline) { toast('SaveInstance', 'Inject Orion into Roblox first', 'error'); return; }
+      if (!integ.bridgeOnline) { toast('SaveInstance', 'Launch Roblox to connect', 'error'); return; }
       bridgeCall('saveinstance.run', {}, 15000).then(() => {
         toast('SaveInstance', 'Started saving the instance...');
         openSaveInstanceWindow();
@@ -3121,7 +3224,7 @@
         });
         return;
       }
-      if (host) { toast('Explorer', 'Inject Orion into Roblox first', 'error'); return; }
+      if (host) { toast('Explorer', 'Launch Roblox to connect', 'error'); return; }
       state.explorer.lastUpdated = Date.now();
       renderExplorerHeader();
       renderExplorerTree();
@@ -3243,7 +3346,7 @@
   function explorerToolHint() {
     const tool = state.explorer.tool || 'none';
     if (tool === 'none') return { text: 'Select a tool', icon: null };
-    if (!integ.bridgeOnline) return { text: 'Inject Orion into Roblox to use tools', icon: 'plug' };
+    if (!integ.bridgeOnline) return { text: 'Launch Roblox to use tools', icon: 'plug' };
     if (tool === 'select') return { text: 'Click an object in the Roblox window to select it', icon: 'cursor' };
     if (state.explorer.toolHasTarget === false) return { text: 'Target is off-screen or has no transform - look at it in Roblox', icon: null };
     const names = {
@@ -3339,7 +3442,7 @@
     const exp = state.explorer;
     let next = tool || 'none';
     if (next !== 'none' && host && !integ.bridgeOnline) {
-      toast('Explorer', 'Inject Orion into Roblox first', 'error');
+      toast('Explorer', 'Launch Roblox to connect', 'error');
       next = 'none';
     }
     exp.tool = next;
@@ -3397,7 +3500,7 @@
     const q = state.explorer.filter.trim().toLowerCase();
     if (!rows.length) {
       const offline = host && !integ.bridgeOnline && !state.explorer.live;
-      const msg = q ? 'No matching instances' : (offline ? 'Inject Orion into Roblox to inspect the game.' : 'No instances found');
+      const msg = q ? 'No matching instances' : (offline ? 'Launch Roblox to inspect the game.' : 'No instances found');
       tree.innerHTML = '<div class="exp-empty-msg">' + esc(msg) + '</div>';
       return;
     }
@@ -3740,7 +3843,7 @@
     if (name === 'ClassName' || name === 'UniqueId') { renderPropsList(); return; }
     if (state.explorer.live) {
       if (!integ.bridgeOnline) {
-        toast('Explorer', 'Inject Orion into Roblox first', 'error');
+        toast('Explorer', 'Launch Roblox to connect', 'error');
         renderPropsList();
         return;
       }
@@ -3798,7 +3901,7 @@
         const p = props.find((x) => x.name === name);
         const next = !(p ? p.value : false);
         if (state.explorer.live) {
-          if (!integ.bridgeOnline) { toast('Explorer', 'Inject Orion into Roblox first', 'error'); return; }
+          if (!integ.bridgeOnline) { toast('Explorer', 'Launch Roblox to connect', 'error'); return; }
           bridgeCall('explorer.setprop', { path: node.pathArr || ['game'], indices: node.indexArr || [], name, expr: next ? 'true' : 'false' }, 20000).then(() => {
             if (p) { p.value = next; p.display = next ? 'true' : 'false'; p.text = p.display; }
             toast('Explorer', 'Updated ' + name);
@@ -3847,7 +3950,7 @@
       const rgb = hexToRgb(colorInput.value);
       closeMenus();
       if (state.explorer.live) {
-        if (!integ.bridgeOnline) { toast('Explorer', 'Inject Orion into Roblox first', 'error'); return; }
+        if (!integ.bridgeOnline) { toast('Explorer', 'Launch Roblox to connect', 'error'); return; }
         bridgeCall('explorer.setprop', { path: node.pathArr || ['game'], indices: node.indexArr || [], name: propName, expr: 'Color3.fromRGB(' + rgb.join(', ') + ')' }, 20000).then(() => {
           toast('Explorer', 'Updated ' + propName);
           state.explorer.propsCache.delete(node.key);
@@ -3922,7 +4025,7 @@
       renderExplorer();
     };
     if (state.explorer.live) {
-      if (!integ.bridgeOnline) { toast('Explorer', 'Inject Orion into Roblox first', 'error'); return; }
+      if (!integ.bridgeOnline) { toast('Explorer', 'Launch Roblox to connect', 'error'); return; }
       bridgeCall('explorer.delete', { path: node.pathArr || ['game'], indices: node.indexArr || [] }, 20000).then(afterDelete)
         .catch((e) => toast('Explorer', (e && e.message) || ('Could not delete ' + node.name), 'error'));
       return;
@@ -4096,7 +4199,7 @@
     const bridgeReady = integ.bridgeOnline && state.explorer.live;
     let initial;
     if (bridgeReady) initial = '-- Decompiling ' + node.path + ' ...\n';
-    else if (state.explorer.live) initial = '-- Orion bridge is offline. Inject Orion to decompile this script.\n';
+    else if (state.explorer.live) initial = '-- Orion bridge is offline. Launch Roblox to decompile this script.\n';
     else initial = buildLocalScriptFallback(node);
     const win = createFloatingWindow({
       title, subtitle: 'Decompiled Script', iconHtml: LUA_LOGO_SVG, width: 780, height: 560,
@@ -4178,7 +4281,7 @@
               const p = props2.find((x) => x.name === name);
               const next = !(p ? p.value : false);
               if (state.explorer.live) {
-                if (!integ.bridgeOnline) { toast('Explorer', 'Inject Orion into Roblox first', 'error'); return; }
+                if (!integ.bridgeOnline) { toast('Explorer', 'Launch Roblox to connect', 'error'); return; }
                 bridgeCall('explorer.setprop', { path: c.pathArr || ['game'], indices: c.indexArr || [], name, expr: next ? 'true' : 'false' }, 20000).then(() => {
                   if (p) { p.value = next; p.display = next ? 'true' : 'false'; p.text = p.display; }
                   toast('Explorer', 'Updated ' + name);
@@ -4211,7 +4314,7 @@
                 finished = true;
                 const value = inputEl.value;
                 if (state.explorer.live) {
-                  if (!integ.bridgeOnline) { toast('Explorer', 'Inject Orion into Roblox first', 'error'); render(); return; }
+                  if (!integ.bridgeOnline) { toast('Explorer', 'Launch Roblox to connect', 'error'); render(); return; }
                   const expr = propExprFor(c, p.name, value);
                   bridgeCall('explorer.setprop', { path: c.pathArr || ['game'], indices: c.indexArr || [], name: p.name, expr }, 20000).then(() => {
                     toast('Explorer', 'Updated ' + p.name);
@@ -4416,6 +4519,1003 @@
     return new Date(ms).toLocaleDateString();
   }
 
+  // -----------------------------------------------------------------------
+  // Home dashboard (Lucid-style landing tab)
+  // -----------------------------------------------------------------------
+  function homeHash(n) {
+    const x = Math.sin(n * 12.9898 + 78.233) * 43758.5453;
+    return x - Math.floor(x);
+  }
+
+  function homeAgo(ms) {
+    const diff = Math.max(0, Date.now() - ms);
+    const min = Math.floor(diff / 60000);
+    if (min < 1) return 'just now';
+    if (min < 60) return min + ' min ago';
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return hr + (hr === 1 ? ' hour ago' : ' hours ago');
+    const day = Math.floor(hr / 24);
+    if (day === 1) return 'Yesterday';
+    if (day < 7) return day + ' days ago';
+    const wk = Math.floor(day / 7);
+    return wk === 1 ? 'Last week' : wk + ' weeks ago';
+  }
+
+  function homeMonthYear(ms) {
+    const d = new Date(ms || Date.now());
+    return d.toLocaleString('en-US', { month: 'long', year: 'numeric' });
+  }
+
+  function homeRecentGames() {
+    const list = Array.isArray(state.recentGames) ? state.recentGames : [];
+    return list.filter((g) => g && Number(g.placeId) > 0)
+      .sort((a, b) => Number(b.at || 0) - Number(a.at || 0))
+      .slice(0, 4);
+  }
+
+  // Records a Roblox place in the recently played history. `touch` moves the
+  // entry to the top (only the first time a place is seen in this session).
+  function noteRecentGame(placeId, opts) {
+    const pid = Number(placeId) || 0;
+    if (!pid) return false;
+    if (!Array.isArray(state.recentGames)) state.recentGames = [];
+    const touch = !!(opts && opts.touch);
+    const now = Date.now();
+    let entry = state.recentGames.find((g) => g && Number(g.placeId) === pid);
+    let changed = false;
+    if (!entry) {
+      entry = { placeId: pid, name: '', creator: '', icon: '', at: now };
+      state.recentGames.unshift(entry);
+      changed = true;
+    } else if (touch && Math.abs(now - Number(entry.at || 0)) > 60000) {
+      entry.at = now;
+      state.recentGames.sort((a, b) => Number(b.at || 0) - Number(a.at || 0));
+      changed = true;
+    }
+    if (state.recentGames.length > 8) {
+      state.recentGames.length = 8;
+      changed = true;
+    }
+    if (!entry.name || !entry.icon) fetchGameInfo(pid);
+    if (changed) persistSoon();
+    return changed;
+  }
+
+  function fetchGameInfo(placeId) {
+    const pid = Number(placeId) || 0;
+    if (!pid) return;
+    const cache = state.gameInfo || (state.gameInfo = {});
+    const prev = cache[pid];
+    if (prev && (prev.loading || prev.name || prev.icon)) return;
+    cache[pid] = { loading: true, name: '', creator: '', icon: '' };
+    const apply = (name, creator, icon) => {
+      cache[pid] = { loading: false, name: name || '', creator: creator || '', icon: icon || '' };
+      const entry = (state.recentGames || []).find((g) => g && Number(g.placeId) === pid);
+      if (entry) {
+        if (name) entry.name = name;
+        if (creator) entry.creator = creator;
+        if (icon) entry.icon = icon;
+        persistSoon();
+      }
+      if (state.view === 'home') renderHome();
+    };
+    if (host) {
+      rpc('game:info', { placeId: pid }, 25000).then((res) => {
+        apply(res && res.name, res && res.creator, res && res.iconUrl);
+      }).catch(() => apply('', '', ''));
+    } else {
+      // Browser/demo fallback: thumbnails endpoint sends CORS headers.
+      fetch('https://thumbnails.roblox.com/v1/places/gameicons?placeIds=' + encodeURIComponent(pid) +
+        '&returnPolicy=PlaceHolder&size=256x256&format=Png&isCircular=false')
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error('bad status'))))
+        .then((j) => {
+          const item = j && Array.isArray(j.data) ? j.data[0] : null;
+          apply('', '', item && item.imageUrl ? String(item.imageUrl) : '');
+        })
+        .catch(() => apply('', '', ''));
+    }
+  }
+
+  function homeRecentScripts() {
+    const seen = new Set();
+    const out = [];
+    const push = (name, content, at) => {
+      if (!name || seen.has(name)) return;
+      seen.add(name);
+      out.push({ name: String(name), content: content || '', at: at || 0 });
+    };
+    const now = Date.now();
+    state.tabs.forEach((t, i) => push(t.name, t.content, now - (i === 0 ? 2 : 26 + i * 22) * 3600000));
+    state.workspaceFiles.forEach((f) => push(f.name, f.content, 0));
+    state.scriptsFolder.forEach((f) => push(f.name, f.content, 0));
+    const offsets = [2 * 3600000, 26 * 3600000, 3 * 86400000, 7 * 86400000];
+    out.forEach((it, i) => { if (!it.at) it.at = now - offsets[Math.min(i, offsets.length - 1)]; });
+    return out.slice(0, 4);
+  }
+
+  function homeGreeting() {
+    const h = new Date().getHours();
+    if (h < 12) return 'Good morning';
+    if (h < 18) return 'Good afternoon';
+    return 'Good evening';
+  }
+
+  const HOME_RELEASES_FALLBACK = [
+    {
+      tag_name: 'v1.5.10', name: 'Orion v1.5.10', published_at: '2026-12-23T09:41:56Z',
+      body: '## Updates\n\n- feat(ui): match external dark layout and fix internal console (`894988a`)\n- docs(readme): rewrite module documentation with logo and contributors (`7e674c0`)\n',
+    },
+    {
+      tag_name: 'v1.5.9', name: 'Orion v1.5.9', published_at: '2026-12-23T04:53:51Z',
+      body: '## Updates\n\n- feat(gates): disable raknet by default via raknet.on marker (`61df3cb`)\n',
+    },
+    {
+      tag_name: 'v1.5.8', name: 'Orion v1.5.8', published_at: '2026-12-23T04:44:33Z',
+      body: '## Updates\n\n- feat(api): align with Volt, Potassium and Real compatibility (`60a02c7`)\n- fix(explorer): chunk tree scans and extend auto refresh interval (`b735f36`)\n- Add external UI bridge and emulator control integration (`f9b8146`)\n',
+    },
+  ];
+
+  function parseHomeRelease(rel) {
+    const tag = String(rel.tag_name || '').replace(/^v/i, '');
+    const name = String(rel.name || rel.tag_name || 'Release');
+    const rows = [];
+    for (const rawLine of String(rel.body || '').split(/\r?\n/)) {
+      const m = rawLine.match(/^\s*[-*]\s+(.*)$/);
+      if (!m) continue;
+      let text = m[1].trim().replace(/`/g, '');
+      if (/^full changelog/i.test(text)) continue;
+      let tagName = 'Improved';
+      const pm = text.match(/^(feat|fix|docs|chore|refactor|perf|style|test|revert)(\([^)]*\))?!?:\s*/i);
+      if (pm) {
+        const kind = pm[1].toLowerCase();
+        tagName = kind === 'fix' ? 'Fixed' : kind === 'feat' ? 'Added' : kind === 'revert' ? 'Removed' : kind === 'perf' ? 'Improved' : 'Changed';
+        text = text.slice(pm[0].length);
+      } else if (/^(add|new)\b/i.test(text)) tagName = 'Added';
+      else if (/^(fix|resolve|correct)/i.test(text)) tagName = 'Fixed';
+      else if (/^(remove|drop|delete)/i.test(text)) tagName = 'Removed';
+      text = text.replace(/\s*\(`?[0-9a-f]{7,}`?\)\s*$/i, '').trim();
+      if (!text) continue;
+      rows.push([tagName, text]);
+    }
+    let title = name.replace(/^Orion\s*/i, '').trim() || ('v' + tag);
+    let list = rows;
+    if (rows.length > 1) {
+      const first = rows[0][1];
+      title = first.charAt(0).toUpperCase() + first.slice(1);
+      list = rows.slice(1);
+    }
+    const date = rel.published_at ? new Date(rel.published_at).toLocaleString('en-US', { month: 'short', day: 'numeric' }) : '';
+    return { ver: tag || '0.0.0', date, title, changes: rows.length, rows: list.slice(0, 5) };
+  }
+
+  function ensureHomeReleases(force) {
+    const ttl = 3 * 60 * 1000;
+    const fresh = state.homeReleases && (Date.now() - (state.homeReleasesAt || 0)) < ttl;
+    if (state.homeReleasesLoading || (!force && fresh)) return;
+    state.homeReleasesLoading = true;
+    fetch('https://api.github.com/repos/Orion-Executor/Module/releases?per_page=3', { headers: { Accept: 'application/vnd.github+json' } })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('bad status'))))
+      .then((list) => {
+        state.homeReleasesLoading = false;
+        state.homeReleasesAt = Date.now();
+        if (!Array.isArray(list) || !list.length) return;
+        const next = list.slice(0, 3).map(parseHomeRelease);
+        const sig = JSON.stringify(next);
+        if (sig === JSON.stringify(state.homeReleases || [])) return;
+        state.homeReleases = next;
+        if (state.view === 'home') renderHome();
+      })
+      .catch(() => { state.homeReleasesLoading = false; });
+  }
+
+  function activityKey(d) {
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+
+  function recordActivity(kind) {
+    const key = activityKey(new Date());
+    const day = state.activity && state.activity[key] ? state.activity[key] : { inject: 0, exec: 0 };
+    if (kind === 'exec') day.exec = Number(day.exec || 0) + 1;
+    else day.inject = Number(day.inject || 0) + 1;
+    if (!state.activity) state.activity = {};
+    state.activity[key] = day;
+    persistSoon();
+    if (state.view === 'home') renderHome();
+  }
+
+  function homeRecentPlace() {
+    const procs = (integ.procs || []).filter((p) => p && p.placeId);
+    if (procs.length) {
+      procs.sort((a, b) => Number(b.startTime || 0) - Number(a.startTime || 0));
+      return procs[0];
+    }
+    if (!host) {
+      const demo = (state.instances || []).find((i) => i && i.placeId);
+      return demo || null;
+    }
+    // Host builds: ignore bundled demo instances, only trust bridge data.
+    const demoIds = new Set((D.instances || []).map((i) => String(i.placeId)));
+    const inst = (state.instances || []).find((i) => i && i.placeId && !demoIds.has(String(i.placeId)));
+    if (inst) return inst;
+    return state.lastPlaceId ? { placeId: state.lastPlaceId } : null;
+  }
+
+  function ensureHomeThumb(placeId) {
+    if (!placeId) return '';
+    const key = String(placeId);
+    const cache = state.homeThumb || (state.homeThumb = {});
+    if (cache[key]) return cache[key].url || '';
+    if (cache._loading !== key) {
+      cache._loading = key;
+      const apply = (url) => {
+        cache[key] = { url: url || '' };
+        if (cache._loading === key) cache._loading = '';
+        if (url && state.view === 'home') {
+          const el = $('homeHeroBg');
+          if (el) { el.style.backgroundImage = 'url("' + url + '")'; el.classList.add('has-image'); }
+        }
+      };
+      if (host) {
+        // Host resolves the icon URL over WinHTTP (Roblox thumbnails have no CORS).
+        rpc('thumb:gameicon', { placeId: Number(placeId) }, 15000).then((res) => {
+          apply(res && res.ok && res.url ? String(res.url) : '');
+        });
+      } else {
+        fetch('https://thumbnails.roblox.com/v1/places/gameicons?placeIds=' + encodeURIComponent(key) +
+          '&returnPolicy=PlaceHolder&size=512x512&format=Png&isCircular=false')
+          .then((r) => (r.ok ? r.json() : Promise.reject(new Error('bad status'))))
+          .then((j) => {
+            const item = j && Array.isArray(j.data) ? j.data[0] : null;
+            apply(item && item.imageUrl ? String(item.imageUrl) : '');
+          })
+          .catch(() => apply(''));
+      }
+    }
+    return '';
+  }
+
+  function refreshUpdateViews() {
+    if (state.view === 'home') renderHome();
+    maybeRerenderSettings();
+  }
+
+  function handleModuleUpdateEvent(data) {
+    if (!data || typeof data !== 'object') return;
+    integ.moduleUpdate = Object.assign({}, integ.moduleUpdate || {}, data);
+    if (data.action === 'check') {
+      if (data.ok) state.updateStatus = data.message || (data.available ? ('Update v' + data.latestVersion + ' available') : 'Up to date');
+      else state.updateStatus = data.error || data.message || 'Update check failed';
+      integ.moduleChecked = true;
+      maybeOpenSetupPrompt();
+    } else if (data.action === 'install') {
+      state.updateStatus = data.message || (data.ok ? 'Updated' : (data.error || 'Update failed'));
+    }
+    refreshUpdateViews();
+  }
+
+  function moduleCheckHost(autoInstall) {
+    if (!host) return false;
+    if (integ.moduleCheckBusy) return true;
+    integ.moduleCheckBusy = true;
+    state.updateStatus = 'Checking...';
+    refreshUpdateViews();
+    rpc('module:update-check', {}, 25000).then((res) => {
+      integ.moduleCheckBusy = false;
+      integ.moduleChecked = true;
+      if (res && res.ok) {
+        integ.moduleUpdate = res;
+        state.updateStatus = res.message || (res.available ? ('Update v' + (res.latestVersion || '') + ' available') : 'Up to date');
+        if (res.available && autoInstall) {
+          moduleInstallHost(true);
+          return;
+        }
+      } else {
+        state.updateStatus = (res && (res.error || res.message)) || 'Update check failed';
+      }
+      refreshUpdateViews();
+      maybeOpenSetupPrompt();
+    }).catch((e) => {
+      integ.moduleCheckBusy = false;
+      integ.moduleChecked = true;
+      state.updateStatus = (e && e.message) || 'Update check failed';
+      refreshUpdateViews();
+      maybeOpenSetupPrompt();
+    });
+    return true;
+  }
+
+  function moduleInstallHost(auto) {
+    if (!host) return false;
+    if (integ.moduleInstallBusy) return true;
+    integ.moduleInstallBusy = true;
+    state.updateStatus = 'Installing update...';
+    refreshUpdateViews();
+    if (!auto) toast('Updater', 'Installing latest module...');
+    rpc('module:update-install', {}, 120000).then((res) => {
+      integ.moduleInstallBusy = false;
+      if (res && res.ok) {
+        integ.moduleUpdate = res;
+        state.updateStatus = res.message || 'Update installed (restart Roblox)';
+        toast('Updater', state.updateStatus, 'success');
+        ensureHomeReleases(true);
+      } else {
+        state.updateStatus = (res && (res.error || res.message)) || 'Update failed';
+        toast('Updater', state.updateStatus, 'error');
+      }
+      refreshUpdateViews();
+    }).catch((e) => {
+      integ.moduleInstallBusy = false;
+      state.updateStatus = (e && e.message) || 'Update failed';
+      toast('Updater', state.updateStatus, 'error');
+      refreshUpdateViews();
+    });
+    return true;
+  }
+
+  function handleEmulatorUpdateEvent(data) {
+    if (!data || typeof data !== 'object') return;
+    integ.emulatorUpdate = Object.assign({}, integ.emulatorUpdate || {}, data);
+    refreshUpdateViews();
+  }
+
+  function emulatorCheckHost() {
+    if (!host) return false;
+    if (integ.emulatorCheckBusy) return true;
+    integ.emulatorCheckBusy = true;
+    refreshUpdateViews();
+    rpc('emulator:update-check', {}, 30000).then((res) => {
+      integ.emulatorCheckBusy = false;
+      if (res && typeof res === 'object') {
+        integ.emulatorUpdate = Object.assign({}, integ.emulatorUpdate || {}, res);
+        if (!res.ok && !res.error) integ.emulatorUpdate.error = res.message || 'Emulator update check failed';
+      }
+      refreshUpdateViews();
+    }).catch((e) => {
+      integ.emulatorCheckBusy = false;
+      integ.emulatorUpdate = Object.assign({}, integ.emulatorUpdate || {}, { ok: false, error: (e && e.message) || 'Emulator update check failed' });
+      refreshUpdateViews();
+    });
+    return true;
+  }
+
+  function emulatorInstallHost() {
+    if (!host) return false;
+    if (integ.emulatorInstallBusy) return true;
+    integ.emulatorInstallBusy = true;
+    toast('Emulator', 'Installing latest emulator...');
+    refreshUpdateViews();
+    rpc('emulator:update-install', {}, 180000).then((res) => {
+      integ.emulatorInstallBusy = false;
+      if (res && res.ok) {
+        integ.emulatorUpdate = Object.assign({}, integ.emulatorUpdate || {}, res);
+        toast('Emulator', res.message || 'Emulator updated', 'success');
+        rpc('emulator:state', {}, 8000).catch(() => {});
+      } else {
+        const msg = (res && (res.error || res.message)) || 'Emulator update failed';
+        integ.emulatorUpdate = Object.assign({}, integ.emulatorUpdate || {}, res || {}, { ok: false, error: msg });
+        toast('Emulator', msg, 'error');
+      }
+      refreshUpdateViews();
+    }).catch((e) => {
+      integ.emulatorInstallBusy = false;
+      const msg = (e && e.message) || 'Emulator update failed';
+      integ.emulatorUpdate = Object.assign({}, integ.emulatorUpdate || {}, { ok: false, error: msg });
+      toast('Emulator', msg, 'error');
+      refreshUpdateViews();
+    });
+    return true;
+  }
+
+  function homeCheckUpdates() {
+    if (!host) {
+      state.updateStatus = 'Checking...';
+      if (state.view === 'home') renderHome();
+      setTimeout(() => {
+        state.updateStatus = 'Up to date';
+        if (state.view === 'home') renderHome();
+      }, 700);
+      return;
+    }
+    // Host-side check: works without injecting Orion into Roblox.
+    moduleCheckHost(false);
+  }
+
+  function homeCheckEmulator() {
+    if (host) {
+      rpc('emulator:state', {}, 8000);
+      if (integ.bridgeOnline) loadEmulator();
+      toast('Emulator', 'Re-checking emulator installation');
+    } else {
+      toast('Emulator', 'Demo mode: emulator is not installed');
+    }
+    if (state.view === 'home') setTimeout(() => { if (state.view === 'home') renderHome(); }, 250);
+  }
+
+  function homeInstallUpdate() {
+    if (host) {
+      moduleInstallHost(false);
+      return;
+    }
+    if (!integ.bridgeOnline) { toast('Updater', 'Launch Roblox to connect', 'error'); return; }
+    state.updateStatus = 'Installing update...';
+    if (state.view === 'home') renderHome();
+    bridgeCall('updater.trigger', { apply: true }, 30000).then((res) => {
+      if (res) { integ.update = res; state.updateStatus = res.message || 'Updating...'; }
+      if (state.view === 'home') renderHome();
+      maybeRerenderSettings();
+      pollUpdater(0);
+    }).catch((e) => {
+      state.updateStatus = (e && e.message) || 'Update failed';
+      if (state.view === 'home') renderHome();
+      maybeRerenderSettings();
+    });
+  }
+
+  function maybeAutoUpdate() {
+    if (!host || integ.autoUpdateChecked) return;
+    integ.autoUpdateChecked = true;
+    // Host-side check on startup; the setup popup handles installing emulator/module.
+    moduleCheckHost(false);
+    emulatorCheckHost();
+  }
+
+  // -----------------------------------------------------------------------
+  // First-run / update setup modal: pick launcher -> install emulator + module
+  // -----------------------------------------------------------------------
+  function maybeOpenSetupPrompt() {
+    if (!host || integ.setupPrompted || state.setup.open) return;
+    if (!integ.emuChecked || !integ.moduleChecked) return;
+    const emu = integ.emulatorInstall || state.emulatorConfig || null;
+    const emuBlockedRunning = !!(emu && emu.blocked && emu.robloxRunning);
+    const emuNeeds = !!(emu && !emu.installed && !emu.blocked && emu.moduleAvailable !== false);
+    const modNeeds = !!(integ.moduleUpdate && integ.moduleUpdate.ok && (integ.moduleUpdate.available || integ.moduleUpdate.missing));
+    if (!emuNeeds && !modNeeds) return;
+    if (emuBlockedRunning && !modNeeds) return;
+    integ.setupPrompted = true;
+    setTimeout(() => { if (!state.setup.open) openSetupModal('pick'); }, 250);
+  }
+
+  function openSetupModal(step) {
+    if (!host) return;
+    state.setup.open = true;
+    state.setup.step = step || 'pick';
+    state.setup.error = '';
+    if (!step || step === 'pick') {
+      state.setup.emuState = 'idle';
+      state.setup.modState = 'idle';
+      state.setup.emuMsg = '';
+      state.setup.modMsg = '';
+      state.setup.busy = false;
+    }
+    renderSetupModal();
+    if (state.setup.step === 'pick') loadSetupFolders();
+  }
+
+  function closeSetupModal() {
+    state.setup.open = false;
+    state.setup.busy = false;
+    integ.setupPrompted = true;
+    renderSetupModal();
+    refreshUpdateViews();
+  }
+
+  function loadSetupFolders() {
+    const st = state.setup;
+    st.loading = true;
+    renderSetupModal();
+    rpc('emulator:folders', {}, 12000).then((res) => {
+      st.loading = false;
+      const folders = res && res.ok && Array.isArray(res.folders) ? res.folders : [];
+      st.folders = folders;
+      if (!st.selected || !folders.some((f) => f.folder === st.selected)) {
+        const sel = folders.find((f) => f.selected) || folders[0];
+        st.selected = sel ? sel.folder : '';
+      }
+      renderSetupModal();
+    }).catch(() => {
+      st.loading = false;
+      st.folders = [];
+      renderSetupModal();
+    });
+  }
+
+  // Solar icon set (https://solar-icons.dev, Bold Duotone), fetched from the
+  // official Iconify mirror so the setup modal does not reuse the module atlas.
+  const SOLAR_ICONS = {
+    'play': '<path fill="currentColor" fill-rule="evenodd" d="M22 12C22 10.9648 21.4695 9.92953 20.4086 9.35258L7.59661 2.38548C5.53435 1.26402 3 2.72368 3 5.0329L3 12H22Z" clip-rule="evenodd"/><path fill="currentColor" d="M7.59662 21.6145L20.4086 14.6474C21.4695 14.0705 22 13.0352 22 12H3L3 18.9671C3 21.2763 5.53435 22.736 7.59662 21.6145Z" opacity=".5"/>',
+    'folder': '<path fill="currentColor" d="M22 14V11.7979C22 9.16554 22 7.84935 21.2305 6.99383C21.1598 6.91514 21.0849 6.84024 21.0062 6.76946C20.1506 6 18.8345 6 16.2021 6H15.8284C14.6747 6 14.0979 6 13.5604 5.84678C13.2651 5.7626 12.9804 5.64471 12.7121 5.49543C12.2237 5.22367 11.8158 4.81578 11 4L10.4497 3.44975C10.1763 3.17633 10.0396 3.03961 9.89594 2.92051C9.27652 2.40704 8.51665 2.09229 7.71557 2.01738C7.52976 2 7.33642 2 6.94975 2C6.06722 2 5.62595 2 5.25839 2.06935C3.64031 2.37464 2.37464 3.64031 2.06935 5.25839C2 5.62595 2 6.06722 2 6.94975V14C2 17.7712 2 19.6569 3.17157 20.8284C4.34315 22 6.22876 22 10 22H14C17.7712 22 19.6569 22 20.8284 20.8284C22 19.6569 22 17.7712 22 14Z" opacity=".5"/><path fill="currentColor" d="M12.25 10C12.25 9.58579 12.5858 9.25 13 9.25H18C18.4142 9.25 18.75 9.58579 18.75 10C18.75 10.4142 18.4142 10.75 18 10.75H13C12.5858 10.75 12.25 10.4142 12.25 10Z"/>',
+    'refresh': '<path fill="currentColor" d="M12.0789 2.25C7.2854 2.25 3.34478 5.913 2.96055 10.5833H2.00002C1.69614 10.5833 1.42229 10.7667 1.30655 11.0477C1.19081 11.3287 1.25606 11.6517 1.47178 11.8657L3.15159 13.5324C3.444 13.8225 3.91567 13.8225 4.20808 13.5324L5.88789 11.8657C6.10361 11.6517 6.16886 11.3287 6.05312 11.0477C5.93738 10.7667 5.66353 10.5833 5.35965 10.5833H4.4668C4.84652 6.75167 8.10479 3.75 12.0789 3.75C14.8484 3.75 17.2727 5.20845 18.6156 7.39279C18.8325 7.74565 19.2944 7.85585 19.6473 7.63892C20.0002 7.42199 20.1104 6.96007 19.8934 6.60721C18.2871 3.99427 15.3873 2.25 12.0789 2.25Z"/><path fill="currentColor" d="M20.8412 10.4666C20.5491 10.1778 20.0789 10.1778 19.7868 10.4666L18.1005 12.1333C17.8842 12.3471 17.8185 12.6703 17.934 12.9517C18.0496 13.233 18.3236 13.4167 18.6278 13.4167H19.5269C19.1456 17.2462 15.876 20.25 11.8828 20.25C9.10034 20.25 6.66595 18.7903 5.31804 16.6061C5.10051 16.2536 4.63841 16.1442 4.28591 16.3618C3.93342 16.5793 3.82401 17.0414 4.04154 17.3939C5.65416 20.007 8.56414 21.75 11.8828 21.75C16.6907 21.75 20.6476 18.0892 21.0332 13.4167H22.0002C22.3044 13.4167 22.5784 13.233 22.694 12.9517C22.8096 12.6703 22.7438 12.3471 22.5275 12.1333L20.8412 10.4666Z" opacity=".5"/>',
+    'close-circle': '<path fill="currentColor" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" opacity=".5"/><path fill="currentColor" d="M8.96967 8.96967C9.26256 8.67678 9.73744 8.67678 10.0303 8.96967L12 10.9394L13.9697 8.96969C14.2626 8.6768 14.7374 8.6768 15.0303 8.96969C15.3232 9.26258 15.3232 9.73746 15.0303 10.0304L13.0607 12L15.0303 13.9696C15.3232 14.2625 15.3232 14.7374 15.0303 15.0303C14.7374 15.3232 14.2625 15.3232 13.9696 15.0303L12 13.0607L10.0304 15.0303C9.73746 15.3232 9.26258 15.3232 8.96969 15.0303C8.6768 14.7374 8.6768 14.2626 8.96969 13.9697L10.9394 12L8.96967 10.0303C8.67678 9.73744 8.67678 9.26256 8.96967 8.96967Z"/>',
+    'check-circle': '<path fill="currentColor" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" opacity=".5"/><path fill="currentColor" d="M16.0303 8.96967C16.3232 9.26256 16.3232 9.73744 16.0303 10.0303L11.0303 15.0303C10.7374 15.3232 10.2626 15.3232 9.96967 15.0303L7.96967 13.0303C7.67678 12.7374 7.67678 12.2626 7.96967 11.9697C8.26256 11.6768 8.73744 11.6768 9.03033 11.9697L10.5 13.4393L12.7348 11.2045L14.9697 8.96967C15.2626 8.67678 15.7374 8.67678 16.0303 8.96967Z"/>',
+    'download': '<g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M3 14.25C3.41421 14.25 3.75 14.5858 3.75 15C3.75 16.4354 3.75159 17.4365 3.85315 18.1919C3.9518 18.9257 4.13225 19.3142 4.40901 19.591C4.68577 19.8678 5.07435 20.0482 5.80812 20.1469C6.56347 20.2484 7.56459 20.25 9 20.25H15C16.4354 20.25 17.4365 20.2484 18.1919 20.1469C18.9257 20.0482 19.3142 19.8678 19.591 19.591C19.8678 19.3142 20.0482 18.9257 20.1469 18.1919C20.2484 17.4365 20.25 16.4354 20.25 15C20.25 14.5858 20.5858 14.25 21 14.25C21.4142 14.25 21.75 14.5858 21.75 15V15.0549C21.75 16.4225 21.75 17.5248 21.6335 18.3918C21.5125 19.2919 21.2536 20.0497 20.6517 20.6516C20.0497 21.2536 19.2919 21.5125 18.3918 21.6335C17.5248 21.75 16.4225 21.75 15.0549 21.75H8.94513C7.57754 21.75 6.47522 21.75 5.60825 21.6335C4.70814 21.5125 3.95027 21.2536 3.34835 20.6517C2.74643 20.0497 2.48754 19.2919 2.36652 18.3918C2.24996 17.5248 2.24998 16.4225 2.25 15.0549C2.25 15.0366 2.25 15.0183 2.25 15C2.25 14.5858 2.58579 14.25 3 14.25Z" opacity=".5"/><path d="M12 16.75C12.2106 16.75 12.4114 16.6615 12.5535 16.5061L16.5535 12.1311C16.833 11.8254 16.8118 11.351 16.5061 11.0715C16.2004 10.792 15.726 10.8132 15.4465 11.1189L12.75 14.0682V3C12.75 2.58579 12.4142 2.25 12 2.25C11.5858 2.25 11.25 2.58579 11.25 3V14.0682L8.55353 11.1189C8.27403 10.8132 7.79963 10.792 7.49393 11.0715C7.18823 11.351 7.16698 11.8254 7.44648 12.1311L11.4465 16.5061C11.5886 16.6615 11.7894 16.75 12 16.75Z"/></g>',
+    'arrow-right': '<path fill="currentColor" fill-rule="evenodd" d="M3.25 12C3.25 11.5858 3.58579 11.25 4 11.25H13.25V12.75H4C3.58579 12.75 3.25 12.4142 3.25 12Z" clip-rule="evenodd" opacity=".5"/><path fill="currentColor" d="M13.25 12.75V18C13.25 18.3034 13.4327 18.5768 13.713 18.6929C13.9932 18.809 14.3158 18.7449 14.5303 18.5304L20.5303 12.5304C20.671 12.3897 20.75 12.1989 20.75 12C20.75 11.8011 20.671 11.6103 20.5303 11.4697L14.5303 5.46969C14.3158 5.25519 13.9932 5.19103 13.713 5.30711C13.4327 5.4232 13.25 5.69668 13.25 6.00002V11.25V12.75Z"/>',
+  };
+  function sol(name, cls) {
+    const body = SOLAR_ICONS[name];
+    if (!body) return '';
+    return '<svg class="solar' + (cls ? ' ' + cls : '') + '" viewBox="0 0 24 24" aria-hidden="true">' + body + '</svg>';
+  }
+
+  // Official launcher icons bundled under web/assets/launchers/.
+  const LAUNCHER_ICONS = {
+    roblox: 'roblox.ico',
+    bloxstrap: 'bloxstrap.ico',
+    fishstrap: 'fishstrap.ico',
+    froststrap: 'froststrap.png',
+  };
+  function setupLauncherTile(name) {
+    const label = name || 'Roblox';
+    const file = LAUNCHER_ICONS[label.trim().toLowerCase()];
+    if (file) return '<span class="setup-launcher-tile is-logo"><img src="assets/launchers/' + file + '" alt="" draggable="false"></span>';
+    return '<span class="setup-launcher-tile">' + sol('folder', 'sol-16') + '</span>';
+  }
+
+  function setupTaskHtml(label, stateKey, msg) {
+    const st = state.setup;
+    const s = st[stateKey];
+    const icon = s === 'ok' ? sol('check-circle', 'sol-16') : (s === 'busy' ? sol('refresh', 'sol-14 setup-spin') : (s === 'error' ? sol('close-circle', 'sol-16') : '\u2022'));
+    const sub = msg || (s === 'busy' ? 'Installing...' : (s === 'ok' ? 'Done' : (s === 'error' ? 'Failed' : 'Waiting')));
+    return '<div class="setup-task ' + s + '"><span class="setup-task-icon">' + icon + '</span><div class="setup-task-info">' +
+      '<div class="setup-task-title">' + esc(label) + '</div><div class="setup-task-sub">' + esc(sub) + '</div></div></div>';
+  }
+
+  function setupHeadHtml(iconHtml, title, sub) {
+    return '<div class="setup-head"><span class="setup-head-icon">' + iconHtml + '</span><div class="setup-head-text">' +
+      '<div class="setup-title">' + esc(title) + '</div><div class="setup-sub">' + esc(sub) + '</div></div></div>';
+  }
+
+  function renderSetupModal() {
+    const root = $('setupModal');
+    if (!root) return;
+    const st = state.setup;
+    if (!st.open) { root.hidden = true; root.innerHTML = ''; return; }
+    root.hidden = false;
+    const selected = st.folders.find((f) => f.folder === st.selected) || null;
+    let body = '';
+    if (st.step === 'pick') {
+      let listHtml = '';
+      if (st.loading) listHtml = '<div class="setup-empty">Scanning Roblox installations...</div>';
+      else if (!st.folders.length) listHtml = '<div class="setup-empty">No Roblox installation found. Install Roblox or choose its Versions folder manually.</div>';
+      else {
+        listHtml = '<div class="setup-folders">' + st.folders.map((f) => {
+          const on = f.folder === st.selected;
+          return '<button class="setup-folder' + (on ? ' selected' : '') + '" data-setup-folder="' + esc(f.folder) + '">' +
+            '<span class="setup-radio' + (on ? ' on' : '') + '"></span>' +
+            setupLauncherTile(f.launcher || 'Roblox') +
+            '<span class="setup-folder-info"><span class="setup-folder-top"><span class="setup-launcher">' + esc(f.launcher || 'Roblox') + '</span>' +
+            (f.emulatorInstalled ? '<span class="setup-badge">Emulator installed</span>' : '') + '</span>' +
+            '<span class="setup-folder-sub">' + esc(f.folderName || '') + ' \u00b7 ' + esc(f.folder || '') + '</span></span></button>';
+        }).join('') + '</div>';
+      }
+      body = setupHeadHtml(sol('folder', 'sol-20'), 'Set up Orion', 'Choose the Roblox installation to install into. Roblox and popular launchers are detected automatically.') +
+        listHtml +
+        '<div class="setup-actions">' +
+          '<button class="browser-btn" data-setup-action="browse">' + sol('folder', 'sol-14') + ' Browse folder...</button>' +
+          '<button class="browser-btn" data-setup-action="refresh">' + sol('refresh', 'sol-14') + ' Refresh</button>' +
+          '<div class="spacer"></div>' +
+          '<button class="browser-btn" data-setup-action="close">' + sol('close-circle', 'sol-14') + ' Cancel</button>' +
+          '<button class="browser-btn primary" data-setup-action="continue"' + (!st.selected || st.loading ? ' disabled' : '') + '>' + sol('arrow-right', 'sol-14') + ' Continue</button>' +
+        '</div>';
+    } else if (st.step === 'install') {
+      body = setupHeadHtml(sol('download', 'sol-20'), 'Installing into ' + (selected ? (selected.launcher || 'Roblox') : 'Roblox'),
+        selected ? ((selected.folderName || '') + ' \u00b7 ' + (selected.folder || '')) : '') +
+        '<div class="setup-tasks">' +
+          setupTaskHtml('Emulator DLL (RobloxPlayerBeta.dll)', 'emuState', st.emuMsg) +
+          setupTaskHtml('Module.dll (latest release)', 'modState', st.modMsg) +
+        '</div>' +
+        (st.error ? '<div class="setup-error">' + esc(st.error) + '</div>' : '') +
+        '<div class="setup-actions"><div class="spacer"></div>' +
+          (st.busy ? '' : '<button class="browser-btn" data-setup-action="close">' + sol('close-circle', 'sol-14') + ' Close</button>') +
+          (st.busy ? '' : '<button class="browser-btn primary" data-setup-action="continue">' + sol('refresh', 'sol-14') + ' Retry</button>') +
+        '</div>';
+    } else {
+      body = setupHeadHtml(sol('check-circle', 'sol-20'), 'Orion is ready', 'Emulator and module are installed. Launch Roblox to connect.') +
+        '<div class="setup-tasks">' +
+          setupTaskHtml('Emulator DLL (RobloxPlayerBeta.dll)', 'emuState', st.emuMsg) +
+          setupTaskHtml('Module.dll (latest release)', 'modState', st.modMsg) +
+        '</div>' +
+        '<div class="setup-actions"><div class="spacer"></div>' +
+          '<button class="browser-btn" data-setup-action="close">' + sol('check-circle', 'sol-14') + ' Done</button>' +
+          '<button class="browser-btn primary" data-setup-action="launch">' + sol('play', 'sol-14') + ' Launch Roblox</button>' +
+        '</div>';
+    }
+    root.innerHTML = '<div class="setup-card" role="dialog" aria-modal="true">' + body + '</div>';
+  }
+
+  function runSetupInstall() {
+    const st = state.setup;
+    if (st.busy) return;
+    st.busy = true;
+    st.step = 'install';
+    st.error = '';
+    st.emuState = 'busy';
+    st.emuMsg = 'Installing emulator DLL...';
+    st.modState = 'idle';
+    st.modMsg = '';
+    renderSetupModal();
+    const finish = () => {
+      st.busy = false;
+      st.step = (st.emuState === 'ok' && st.modState === 'ok') ? 'done' : 'install';
+      renderSetupModal();
+      refreshUpdateViews();
+    };
+    rpc('emulator:install', { folder: st.selected }, 180000).then((res) => {
+      const ok = !!(res && res.ok && res.installed && !res.blocked);
+      st.emuState = ok ? 'ok' : 'error';
+      st.emuMsg = ok ? ('Installed into ' + (res.folderName || 'Roblox')) : ((res && (res.error || res.message)) || 'Emulator install failed');
+      if (!ok) { st.error = st.emuMsg; finish(); return; }
+      st.modState = 'busy';
+      st.modMsg = 'Checking latest release...';
+      renderSetupModal();
+      rpc('module:update-check', {}, 30000).then((chk) => {
+        if (!chk || !chk.ok) {
+          st.modState = 'error';
+          st.modMsg = (chk && (chk.error || chk.message)) || 'Update check failed';
+          st.error = st.modMsg;
+          finish();
+          return;
+        }
+        integ.moduleUpdate = chk;
+        if (!chk.available) {
+          st.modState = 'ok';
+          st.modMsg = chk.message || ('Up to date (v' + (chk.currentVersion || '') + ')');
+          state.updateStatus = st.modMsg;
+          finish();
+          return;
+        }
+        st.modMsg = 'Downloading v' + (chk.latestVersion || '') + '...';
+        renderSetupModal();
+        rpc('module:update-install', {}, 180000).then((ins) => {
+          const mok = !!(ins && ins.ok);
+          st.modState = mok ? 'ok' : 'error';
+          st.modMsg = mok ? (ins.message || ('Installed v' + (ins.latestVersion || ''))) : ((ins && (ins.error || ins.message)) || 'Module install failed');
+          if (mok) {
+            integ.moduleUpdate = ins;
+            state.updateStatus = st.modMsg;
+            ensureHomeReleases(true);
+          } else {
+            st.error = st.modMsg;
+          }
+          finish();
+        }).catch((e) => {
+          st.modState = 'error';
+          st.modMsg = (e && e.message) || 'Module install failed';
+          st.error = st.modMsg;
+          finish();
+        });
+      }).catch((e) => {
+        st.modState = 'error';
+        st.modMsg = (e && e.message) || 'Update check failed';
+        st.error = st.modMsg;
+        finish();
+      });
+    }).catch((e) => {
+      st.emuState = 'error';
+      st.emuMsg = (e && e.message) || 'Emulator install failed';
+      st.error = st.emuMsg;
+      finish();
+    });
+  }
+
+  function initSetupModal() {
+    const root = $('setupModal');
+    if (!root) return;
+    root.addEventListener('click', (e) => {
+      const st = state.setup;
+      if (e.target === root) { if (!st.busy) closeSetupModal(); return; }
+      const f = e.target.closest('[data-setup-folder]');
+      if (f) { st.selected = f.dataset.setupFolder; renderSetupModal(); return; }
+      const act = e.target.closest('[data-setup-action]');
+      if (!act) return;
+      const a = act.dataset.setupAction;
+      if (a === 'close') closeSetupModal();
+      else if (a === 'refresh') loadSetupFolders();
+      else if (a === 'continue') {
+        if (st.step === 'pick') {
+          if (!st.selected) return;
+          st.step = 'install';
+          st.emuState = 'idle';
+          st.modState = 'idle';
+          st.emuMsg = '';
+          st.modMsg = '';
+          runSetupInstall();
+        } else if (st.step === 'install') {
+          runSetupInstall();
+        }
+      } else if (a === 'browse') {
+        rpc('emulator:choose-folder', {}, 120000).then((res) => {
+          if (res && res.ok) loadSetupFolders();
+          else if (res && res.error) toast('Emulator', res.error, 'error');
+        }).catch(() => {});
+      } else if (a === 'launch') {
+        closeSetupModal();
+        homeEmulatorLaunch();
+      }
+    });
+  }
+
+  function pollUpdater(n) {
+    if (!host || !integ.bridgeOnline || n > 12) return;
+    setTimeout(() => {
+      if (!integ.bridgeOnline) return;
+      bridgeCall('updater.state', {}, 8000).then((r) => {
+        if (!r) return;
+        integ.update = r;
+        state.updateStatus = r.message || state.updateStatus || 'Up to date';
+        if (state.view === 'home') renderHome();
+        maybeRerenderSettings();
+        if (r.updating || r.available) pollUpdater(n + 1);
+      }).catch(() => {});
+    }, 2500);
+  }
+
+  function homeEmulatorLaunch() {
+    if (!host) return;
+    rpc('emulator:launch-roblox', {}, 15000).then((res) => {
+      if (res && !res.ok) toast('Emulator', res.error || 'Could not launch Roblox', 'error');
+    }).catch((e) => toast('Emulator', (e && e.message) || 'Could not launch Roblox', 'error'));
+  }
+
+  function renderHome() {
+    const root = $('view-home');
+    if (!root) return;
+    const ver = state.version || '1.6.1';
+    const acc = (Array.isArray(state.accounts) && state.accounts[0]) || null;
+    const accName = acc ? (acc.displayName || acc.username || 'Account') : 'Guest';
+    const memberSince = homeMonthYear(acc && acc.savedAt ? acc.savedAt : Date.now());
+    const activeTab = currentTab() || state.tabs[0] || { name: 'Untitled tab' };
+    const bridgeOnline = !!integ.bridgeOnline;
+
+    // Recently played games (place ids seen from running clients / bridge state)
+    if (state.lastPlaceId) noteRecentGame(state.lastPlaceId, { touch: false });
+    const recentGames = homeRecentGames();
+    const thumbs = ['warm', 'crimson', 'amber', 'cool'];
+    let recentHtml = '';
+    recentGames.forEach((g, i) => {
+      const pid = Number(g.placeId) || 0;
+      const playing = (integ.procs || []).some((p) => p && Number(p.placeId) === pid);
+      const title = g.name || ('Place ' + pid);
+      const icon = g.icon || '';
+      const thumbInner = icon
+        ? '<img class="home-game-img" src="' + esc(icon) + '" alt="" draggable="false">'
+        : '<span class="home-game-glyph">' + sol('play', 'sol-24') + '</span>';
+      const meta = (g.creator ? g.creator + ' \u00b7 ' : '') + (g.at ? homeAgo(g.at) : '');
+      recentHtml += '<button class="home-game-card" data-haction="open-game" data-place-id="' + pid + '" title="Open ' + esc(title) + ' on Roblox">' +
+        '<div class="home-game-thumb home-thumb-' + thumbs[i % thumbs.length] + '">' +
+          thumbInner +
+          (playing ? '<span class="home-game-badge live">Playing now</span>' : '') +
+        '</div>' +
+        '<div class="home-game-name">' + esc(title) + '</div>' +
+        '<div class="home-game-meta"><span class="home-clock"></span>' + esc(meta) + '</div>' +
+      '</button>';
+    });
+    if (!recentHtml) {
+      recentHtml = '<div class="home-empty-card">No games played yet. Launch Roblox and join a game to see it here.</div>';
+    }
+
+    // Activity heatmap: 16 weeks x 7 days (Mon..Sun) from real recorded activity
+    const weeks = 16;
+    const dayLabels = ['Mon', '', 'Wed', '', 'Fri', '', 'Sun'];
+    const actMap = (state.activity && typeof state.activity === 'object') ? state.activity : {};
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const todayDow = (today.getDay() + 6) % 7; // 0 = Monday
+    const gridStart = new Date(today.getTime());
+    gridStart.setDate(gridStart.getDate() - todayDow - (weeks - 1) * 7);
+    const levelOf = (n) => (n <= 0 ? 0 : n <= 2 ? 1 : n <= 5 ? 2 : 3);
+    const months = [];
+    let lastMonth = -1;
+    for (let w = 0; w < weeks; w++) {
+      const md = new Date(gridStart.getTime());
+      md.setDate(md.getDate() + w * 7);
+      if (md.getMonth() !== lastMonth) {
+        lastMonth = md.getMonth();
+        months.push(md.toLocaleString('en-US', { month: 'short' }));
+      }
+    }
+    let cellsHtml = '';
+    let weekInject = 0;
+    let weekActive = 0;
+    for (let w = 0; w < weeks; w++) {
+      cellsHtml += '<div class="home-heat-col">';
+      for (let r = 0; r < 7; r++) {
+        const d = new Date(gridStart.getTime());
+        d.setDate(d.getDate() + w * 7 + r);
+        if (d.getTime() > today.getTime()) {
+          cellsHtml += '<span class="home-heat-cell lvl-0 is-future"></span>';
+          continue;
+        }
+        const entry = actMap[activityKey(d)] || null;
+        const inj = entry ? Number(entry.inject || 0) : 0;
+        const ex = entry ? Number(entry.exec || 0) : 0;
+        const total = inj + ex;
+        if (w === weeks - 1) {
+          weekInject += inj;
+          if (total > 0) weekActive++;
+        }
+        const tip = activityKey(d) + ': ' + inj + ' injection' + (inj === 1 ? '' : 's') + ', ' + ex + ' execution' + (ex === 1 ? '' : 's');
+        cellsHtml += '<span class="home-heat-cell lvl-' + levelOf(total) + '" title="' + esc(tip) + '"></span>';
+      }
+      cellsHtml += '</div>';
+    }
+    const monthHtml = months.map((m) => '<span>' + esc(m) + '</span>').join('');
+
+    // Changelog cards — live from github.com/Orion-Executor/Module releases
+    const changelog = state.homeReleases || HOME_RELEASES_FALLBACK.map(parseHomeRelease);
+    let changelogHtml = '';
+    for (const c of changelog) {
+      let rows = '';
+      for (const [tag, text] of c.rows) {
+        rows += '<div class="home-cl-row"><span class="home-cl-tag">' + esc(tag) + '</span><span class="home-cl-text">' + esc(text) + '</span></div>';
+      }
+      changelogHtml += '<div class="home-cl-card">' +
+        '<div class="home-cl-head">' +
+          '<span class="home-cl-ver">' + esc(c.ver) + '</span>' +
+          '<div class="home-cl-headinfo">' +
+            '<div class="home-cl-title">' + esc(c.title) + '</div>' +
+            '<div class="home-cl-sub">' + esc(c.date) + ' · ' + c.changes + ' change' + (c.changes === 1 ? '' : 's') + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="home-cl-rows">' + rows + '</div>' +
+        '<button class="home-cl-link" data-haction="releases">Release notes <span class="home-arrow">›</span></button>' +
+      '</div>';
+    }
+
+    // Hero background: most recently played game's icon, blurred.
+    const place = homeRecentPlace();
+    const placeId = place ? Number(place.placeId || 0) : 0;
+    if (placeId && state.lastPlaceId !== placeId) { state.lastPlaceId = placeId; persistSoon(); }
+    const heroUrl = placeId ? ensureHomeThumb(placeId) : '';
+    const heroBgClass = 'home-hero-bg' + (heroUrl ? ' has-image' : '');
+    const heroBgStyle = heroUrl ? ' style="background-image:url(\'' + esc(heroUrl) + '\')"' : '';
+
+    // Update card state
+    const emuCfg = integ.emulatorInstall || state.emulatorConfig || null;
+    const emuAttached = !!state.emulatorAttached || !!integ.emulatorAttached;
+    const emuBusy = !!integ.emuBusy;
+    const emuInstalled = !!(emuCfg && emuCfg.installed);
+    const emuBlocked = !!(emuCfg && emuCfg.blocked);
+    const emuNoModule = !!(emuCfg && emuCfg.moduleAvailable === false);
+    const emuRunning = !!(emuCfg && emuCfg.robloxRunning);
+    let emuText = 'Not installed', emuCls = 'warn';
+    if (emuAttached) { emuText = 'Attached'; emuCls = ''; }
+    else if (!host) { emuText = 'Demo mode'; emuCls = 'dim'; }
+    else if (emuBusy) { emuText = 'Installing...'; emuCls = ''; }
+    else if (emuInstalled) { emuText = 'Installed'; emuCls = ''; }
+    else if (emuBlocked) { emuText = emuRunning ? 'Close Roblox to install' : 'Blocked'; emuCls = 'warn'; }
+    else if (emuNoModule) { emuText = 'Module missing'; emuCls = 'warn'; }
+    const emuFolder = emuCfg && (emuCfg.folderName || emuCfg.folder) ? String(emuCfg.folderName || emuCfg.folder) : '';
+    const emuPath = emuCfg && emuCfg.folder ? String(emuCfg.folder) : '';
+    const emuLauncher = emuCfg && emuCfg.launcher ? String(emuCfg.launcher) : '';
+    const emuVer = emuCfg && emuCfg.emulatorVersion ? String(emuCfg.emulatorVersion) : '1.1.6';
+    const upd = integ.update || null;
+    const hostUpd = integ.moduleUpdate || null;
+    const updateAvail = !!(hostUpd && hostUpd.available) || !!(upd && upd.available);
+    const updateBusy = !!(integ.moduleInstallBusy || integ.moduleCheckBusy) || !!(upd && upd.updating);
+    const checkingUpdate = state.updateStatus === 'Checking...' || updateBusy;
+    const emuInstallDisabled = emuBusy || emuNoModule;
+    const emuNote = emuCfg && emuCfg.message && (!emuInstalled || emuBlocked) && !emuAttached ? String(emuCfg.message) : '';
+
+    root.innerHTML =
+      '<div class="home-page"><div class="home-inner">' +
+        '<div class="home-hero">' +
+          '<div class="home-hero-glow" aria-hidden="true"></div>' +
+          '<div class="' + heroBgClass + '" id="homeHeroBg"' + heroBgStyle + ' aria-hidden="true"></div>' +
+          '<div class="home-hero-shade" aria-hidden="true"></div>' +
+          '<div class="home-hero-text">' +
+            '<h1 class="home-greeting">' + homeGreeting() + ', ' + esc(accName) + '</h1>' +
+            '<div class="home-hero-sub">Take control of everything, in one place.</div>' +
+          '</div>' +
+          '<div class="home-hero-continue">' +
+            '<div class="home-continue-thumb">' + LUA_LOGO_SVG + '</div>' +
+            '<div class="home-continue-info">' +
+              '<div class="home-continue-title">Continue in ' + esc(activeTab.name.replace(/\.(lua|luau)$/i, '')) + '</div>' +
+              '<div class="home-continue-sub"><span class="dot ' + (bridgeOnline ? 'green' : 'muted') + '"></span>' + (bridgeOnline ? 'Bridge connected' : 'Ready to execute') + '</div>' +
+            '</div>' +
+            '<button class="home-join-btn" data-haction="continue">' + si('play', 'si-12') + '<span>Continue</span></button>' +
+          '</div>' +
+        '</div>' +
+
+        '<div class="home-cols">' +
+          '<div class="home-col-main">' +
+            '<div class="home-sec-head"><span class="home-sec-title">Recently played</span>' +
+              '<button class="home-sec-link" data-haction="open-games">Browse games <span class="home-arrow">›</span></button></div>' +
+            '<div class="home-recent-grid">' + recentHtml + '</div>' +
+
+            '<div class="home-sec-head home-sec-gap"><span class="home-sec-title">Changelog</span>' +
+              '<button class="home-sec-link" data-haction="releases">All releases <span class="home-arrow">›</span></button></div>' +
+            '<div class="home-changelog-grid">' + changelogHtml + '</div>' +
+          '</div>' +
+
+          '<div class="home-col-side">' +
+            '<div class="home-card home-activity">' +
+              '<div class="home-card-head">' +
+                '<span class="home-card-title">Activity</span>' +
+                '<span class="home-activity-range">' + esc(months[0] || '') + ' to ' + esc(months[months.length - 1] || '') + '</span>' +
+              '</div>' +
+              '<div class="home-heat-months">' + monthHtml + '</div>' +
+              '<div class="home-heat-wrap">' +
+                '<div class="home-heat-days">' + dayLabels.map((d) => '<span>' + d + '</span>').join('') + '</div>' +
+                '<div class="home-heat-grid">' + cellsHtml + '</div>' +
+              '</div>' +
+              '<div class="home-activity-foot">' + weekInject + ' injection' + (weekInject === 1 ? '' : 's') + ' this week, ' + weekActive + ' active day' + (weekActive === 1 ? '' : 's') + '</div>' +
+            '</div>' +
+
+            '<div class="home-card home-account home-updates">' +
+              '<div class="home-acc-head">' +
+                '<div>' +
+                  '<div class="home-acc-name">Updates</div>' +
+                  '<div class="home-acc-since">Module, emulator and client ' + esc(ver) + '</div>' +
+                '</div>' +
+                '<button class="home-sec-link" data-haction="updates-settings">Settings <span class="home-arrow">›</span></button>' +
+              '</div>' +
+              '<div class="home-acc-rows">' +
+                '<div class="home-acc-row"><span class="home-acc-k">Module</span><span class="home-acc-v"><span class="home-status-pill ' + (bridgeOnline ? 'on' : 'off') + '"><span class="dot ' + (bridgeOnline ? 'green' : 'muted') + '"></span>' + (bridgeOnline ? 'Active' : 'Offline') + '</span></span></div>' +
+                '<div class="home-acc-row"><span class="home-acc-k">Module update</span><span class="home-acc-v"><span class="home-update-status">' + esc(state.updateStatus || 'Up to date') + '</span>' +
+                  (updateAvail && !updateBusy ? '<button class="home-mini-btn primary" data-haction="install-update">' + si('plug', 'si-12') + '<span>Install</span></button>' : '') +
+                  '<button class="home-mini-btn" data-haction="check-update"' + (checkingUpdate ? ' disabled' : '') + '>' + si('refresh', 'si-12') + '<span>Check</span></button></span></div>' +
+                '<div class="home-acc-row"><span class="home-acc-k">Emulator</span><span class="home-acc-v"><span class="' + emuCls + '" title="' + esc((emuCfg && emuCfg.message) || '') + '">' + esc(emuText) + '</span>' +
+                  (host ? '<button class="home-mini-btn' + (emuInstalled || emuAttached ? '' : ' primary') + '" data-haction="emu-install"' + (emuInstallDisabled ? ' disabled' : '') + '>' + si('plug', 'si-12') + '<span>' + (emuInstalled ? 'Reinstall' : 'Install') + '</span></button>' : '') +
+                  '<button class="home-mini-btn" data-haction="check-emulator"' + (emuBusy ? ' disabled' : '') + '>' + si('refresh', 'si-12') + '<span>Recheck</span></button></span></div>' +
+                (emuNote ? '<div class="home-acc-row home-acc-note"><span class="home-emu-note">' + esc(emuNote) + '</span></div>' : '') +
+                '<div class="home-acc-row"><span class="home-acc-k">Emulator build</span><span class="home-acc-v"><span class="home-emu-meta" title="' + esc(emuPath) + '">v' + esc(emuVer) + (emuLauncher ? ' · ' + esc(emuLauncher) : '') + (emuFolder ? ' · ' + esc(emuFolder) : '') + '</span></span></div>' +
+                '<div class="home-acc-row"><span class="home-acc-k">Roblox folder</span><span class="home-acc-v">' + (host ? '<button class="home-mini-btn" data-haction="emu-folder"' + (emuBusy ? ' disabled' : '') + '>' + si('folder', 'si-12') + '<span>Choose</span></button><button class="home-mini-btn" data-haction="emu-launch">' + si('play', 'si-12') + '<span>Launch</span></button>' : '<span class="home-acc-v dim">Demo mode</span>') + '</span></div>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div></div>';
+    ensureHomeReleases();
+  }
+
+  function bindHomeEvents() {
+    const root = $('view-home');
+    if (!root) return;
+    root.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-haction]');
+      if (!btn) return;
+      const act = btn.dataset.haction;
+      if (act === 'open-game') {
+        const pid = Number(btn.dataset.placeId || 0);
+        if (pid > 0) {
+          const url = 'https://www.roblox.com/games/' + pid;
+          if (host) post({ type: 'browser:open', url });
+          else window.open(url, '_blank', 'noopener');
+        }
+      } else if (act === 'open-games') {
+        const url = 'https://www.roblox.com/discover';
+        if (host) post({ type: 'browser:open', url });
+        else window.open(url, '_blank', 'noopener');
+      } else if (act === 'all-scripts') {
+        navigate('scripts');
+      } else if (act === 'continue') {
+        navigate('editor');
+      } else if (act === 'manage') {
+        navigate('accounts');
+      } else if (act === 'updates-settings') {
+        const idx = SETTINGS_TABS.findIndex((t) => t.id === 'updates');
+        if (idx >= 0) state.settingsSection = idx;
+        navigate('settings');
+      } else if (act === 'check-update') {
+        homeCheckUpdates();
+      } else if (act === 'check-emulator') {
+        homeCheckEmulator();
+      } else if (act === 'install-update') {
+        homeInstallUpdate();
+      } else if (act === 'emu-install') {
+        openSetupModal('pick');
+      } else if (act === 'emu-folder') {
+        openSetupModal('pick');
+      } else if (act === 'emu-launch') {
+        homeEmulatorLaunch();
+      } else if (act === 'releases') {
+        const url = 'https://github.com/Orion-Executor/Module/releases';
+        if (host) post({ type: 'browser:open', url });
+        else toast('Releases', 'github.com/Orion-Executor/Module/releases');
+      }
+    });
+  }
+
   function renderAccounts() {
     const root = $('view-accounts');
     if (!root) return;
@@ -4617,7 +5717,7 @@
     html += '<div class="clients-head">' +
       '<span class="clients-title">' + si('plug') + '<span>CLIENTS</span></span>' +
       '<span class="clients-count">' + rows.length + ' open</span>' +
-      (rows.length ? '<span class="clients-hint">Inject a client or click a connected row to select</span>' : '') +
+      (rows.length ? '<span class="clients-hint">Click a connected row to select it</span>' : '') +
       '</div>';
     html += '<div class="clients-panel">';
     if (!rows.length) {
@@ -4642,14 +5742,13 @@
         if (inst && inst.port) metaParts.push(':' + inst.port);
         else if (proc && proc.startTime) { const d = new Date(Number(proc.startTime)); metaParts.push('started ' + d.toTimeString().slice(0, 5)); }
         const meta = metaParts.join('  \u2022  ');
-        const busy = integ.injecting && integ.injectingPid === row.pid;
         const avatarHtml = '<span class="client-avatar">' +
           (avatarUrl ? '<img src="' + esc(avatarUrl) + '" alt="" loading="lazy" onerror="this.remove()">' : '') +
           '<span class="client-avatar-fallback">' + esc(initial) + '</span></span>';
         html += '<div class="inst-row client-card' + (sel ? ' selected' : '') + (!row.injected ? ' not-injected' : '') + '" data-inst="' + esc(inst ? inst.id : '') + '" data-pid="' + row.pid + '">' +
           (inst
             ? '<span class="inst-check" title="Toggle selection for Selected mode">' + (sel ? '<svg viewBox="0 0 24 24"><path d="m5 12 5 5 9-10" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>' : '') + '</span>'
-            : '<span class="inst-check inst-check-empty" title="Inject this client to make it selectable"></span>') +
+            : '<span class="inst-check inst-check-empty" title="Launch Roblox to connect this client"></span>') +
           avatarHtml +
           '<div class="client-card-info">' +
             '<div class="client-card-top">' +
@@ -4661,13 +5760,11 @@
             '<div class="client-card-meta">' + esc(meta) + '</div>' +
           '</div>' +
           '<div class="client-card-actions">' +
-            (row.injected
-              ? '<span class="inst-status-pill' + (row.connected ? ' injected' : '') + '">' + (row.connected ? 'CONNECTED' : 'INJECTED') + '</span>'
-              : (emuModuleMissing ? '<span class="inst-status-pill">MODULE MISSING</span>'
-                : (emuBlocked ? '<span class="inst-status-pill">EMULATOR REQUIRED</span>' : '<span class="inst-status-pill">NOT INJECTED</span>'))) +
+            (row.connected
+              ? '<span class="inst-status-pill injected">CONNECTED</span>'
+              : (row.injected ? '<span class="inst-status-pill">CONNECTING</span>' : '<span class="inst-status-pill">NOT CONNECTED</span>')) +
             '<div class="client-card-buttons">' +
               '<button class="browser-btn inst-save-btn" data-iaction="save-account" data-pid="' + row.pid + '"' + (state.savingPid === row.pid ? ' disabled' : '') + '>' + (state.savingPid === row.pid ? 'Saving...' : 'Save') + '</button>' +
-              (row.injected ? '' : '<button class="browser-btn primary inst-inject-btn" data-iaction="inject-pid" data-pid="' + row.pid + '"' + ((busy || emuAttachBlocked) ? ' disabled' : '') + (emuAttachBlocked ? ' title="' + esc(emuWarn) + '"' : '') + '>' + (busy ? 'Injecting...' : 'Inject') + '</button>') +
             '</div>' +
           '</div>' +
           '</div>';
@@ -4786,11 +5883,6 @@
     root.querySelectorAll('[data-iaction]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         const action = btn.dataset.iaction;
-        if (action === 'inject-pid') {
-          e.stopPropagation();
-          injectPid(Number(btn.dataset.pid));
-          return;
-        }
         if (action === 'save-account') {
           e.stopPropagation();
           saveClientAccount(Number(btn.dataset.pid));
@@ -4820,7 +5912,7 @@
           if (!others.length) return;
           if (!integ.bridgeOnline) {
             addLog('INFO', 'Instances', 'Teleporting other instances to this server');
-            toast('Instances', 'Inject Orion into Roblox first', 'error');
+            toast('Instances', 'Launch Roblox to connect', 'error');
             return;
           }
           const lua = "game:GetService('TeleportService'):TeleportToPlaceInstance(" + placeId + ", '" + jobId.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "')";
@@ -4911,7 +6003,7 @@
     initMonacoEditor();
 
     // Initial view
-    navigate('editor');
+    navigate('home');
     initIntegration();
     requestAnimationFrame(() => updateNavPill());
 
