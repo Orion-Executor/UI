@@ -2,11 +2,12 @@
 
 External Win32 + WebView2 desktop UI for **Orion** — built as a standalone project. It does **not** require `OrionModule` or `Emulator` source projects at build time: the module and emulator are picked up as **side-by-side files next to `OrionUI.exe`** at runtime.
 
-- Pure black & white WebUI (embedded HTML/CSS/JS + Monaco editor, icons)
-- Rounded native DWM window, smooth custom drag, splash screen
+- SUQUI-style WebUI: 52 built-in theme palettes (default **Dark**), minimal premium look with low-alpha translucent panels over a subtle ASCII halftone dot backdrop (15 fields) and an adjustable visible panel blur, Windows 11 caption buttons, quartic-eased motion (embedded HTML/CSS/JS + Monaco editor, Solar icon atlas)
+- Dedicated **Accounts** tab (SUQUI-style): browser login or `.ROBLOSECURITY` cookie paste with validation, multi-instance info, quick join, saved account cards with launch / copy-cookie / remove
+- Rounded native DWM window, smooth custom drag, SUQUI-style boot/loading screen (`BootWindow` 1:1)
 - Bridge client for the Orion module (`127.0.0.1:6970–6984`, bearer token)
 - Automatic module deploy + automatic emulator install into the active Roblox version folder
-- Explorer, ScriptBlox browser (host WinHTTP, no module needed), OUTPUT panel, clients, saved accounts, Settings → Emulator
+- Explorer, ScriptBlox browser (host WinHTTP, no module needed), OUTPUT panel, clients, Accounts tab, Settings → Appearance (theme + ASCII field + blur), Settings → Emulator
 
 ## Runtime files next to `OrionUI.exe`
 

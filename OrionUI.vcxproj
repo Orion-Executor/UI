@@ -110,6 +110,8 @@
     <None Include="web\index.html" />
     <None Include="web\style.css" />
     <None Include="web\data.js" />
+    <None Include="web\themes.js" />
+    <None Include="web\ascii-bg.js" />
     <None Include="web\monaco-setup.js" />
     <None Include="web\app.js" />
   </ItemGroup>

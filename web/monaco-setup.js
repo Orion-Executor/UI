@@ -243,60 +243,90 @@ window.OrionMonaco = (() => {
       }
     });
 
-    // Theme matching the internal Roblox-default dark Luau palette.
-    monaco.editor.defineTheme('OrionTheme', {
-      base: 'vs-dark',
-      inherit: true,
-      rules: [
-        { token: '', foreground: 'CCCCCC' },
-        { token: 'comment', foreground: '666666', fontStyle: 'italic' },
-        { token: 'keyword', foreground: 'F86D7C' },
-        { token: 'string', foreground: 'ADF195' },
-        { token: 'string.escape', foreground: 'FFC600' },
-        { token: 'number', foreground: 'FFC600' },
-        { token: 'type', foreground: '84D6F7' },
-        { token: 'constant', foreground: '84D6F7' },
-        { token: 'predefined', foreground: '84D6F7' },
-        { token: 'identifier', foreground: 'CCCCCC' },
-        { token: 'delimiter', foreground: 'CCCCCC' },
-        { token: 'operator', foreground: 'CCCCCC' }
-      ],
-      colors: {
-        'editor.background': '#000000',
-        'editor.foreground': '#CCCCCC',
-        'editorLineNumber.foreground': '#5E5E66',
-        'editorLineNumber.activeForeground': '#ABABAB',
-        'editor.lineHighlightBackground': '#0A0A0C',
-        'editor.lineHighlightBorder': '#00000000',
-        'editor.selectionBackground': '#FFFFFF2E',
-        'editor.inactiveSelectionBackground': '#FFFFFF18',
-        'editor.selectionHighlightBackground': '#FFFFFF14',
-        'editorCursor.foreground': '#FFFFFF',
-        'editorIndentGuide.background': '#141416',
-        'editorIndentGuide.activeBackground': '#2A2A2E',
-        'editorWidget.background': '#070708',
-        'editorWidget.border': '#1E1E23',
-        'editorHoverWidget.background': '#070708',
-        'editorHoverWidget.border': '#1E1E23',
-        'editorSuggestWidget.background': '#070708',
-        'editorSuggestWidget.border': '#1E1E23',
-        'editorSuggestWidget.foreground': '#F3F4F7',
-        'editorSuggestWidget.selectedBackground': '#151517',
-        'editorSuggestWidget.highlightForeground': '#60A5FA',
-        'list.hoverBackground': '#101012',
-        'list.activeSelectionBackground': '#151517',
-        'scrollbarSlider.background': '#26262C80',
-        'scrollbarSlider.hoverBackground': '#34343CA0',
-        'scrollbarSlider.activeBackground': '#44444EC0',
-        'editorBracketMatch.background': '#00000000',
-        'editorBracketMatch.border': '#3B82F6'
-      }
-    });
+    defineOrionTheme(monaco, currentPalette);
 
     ready = true;
     while (pending.length)
       pending.shift()(window.monaco);
   });
+
+  // Palette driven by web/themes.js (SUQUI ColorSyntax tokens + theme chrome).
+  const DEFAULT_PALETTE = {
+    light: false,
+    keyword: 'C792EA', str: 'A5D6A7', number: 'F2B482', type: '7FD4C9', op: 'ABABAB',
+    comment: '6B6B6B', ident: 'FFFFFF',
+    bg: '00000000', fg: 'FFFFFF',
+    lineBg: '#1A1A1A6B',
+    sel: '#8C8C8C8C', selInactive: '#8C8C8C47', selHighlight: '#FFFFFF1F',
+    lineNum: '6B6B6B', lineNumActive: 'FFFFFF', cursor: 'FFFFFF',
+    indent: '#27272799', indentActive: '272727',
+    widgetBg: '101010', widgetBorder: '272727', widgetFg: 'FFFFFF', widgetSel: '1B1B1B', widgetHighlight: 'FFFFFF',
+    listHover: '1A1A1A', listActive: '1B1B1B',
+    slider: '#FFFFFF33', sliderHover: '#FFFFFF55', sliderActive: '#FFFFFF80',
+    bracketBg: '#FFFFFF1F', bracketBorder: 'FFFFFF'
+  };
+  let currentPalette = DEFAULT_PALETTE;
+
+  function defineOrionTheme(monaco, p) {
+    const h = (c) => '#' + String(c || '').replace(/^#/, '');
+    monaco.editor.defineTheme('OrionTheme', {
+      base: p.light ? 'vs' : 'vs-dark',
+      inherit: true,
+      rules: [
+        { token: '', foreground: p.ident },
+        { token: 'comment', foreground: p.comment, fontStyle: 'italic' },
+        { token: 'keyword', foreground: p.keyword },
+        { token: 'string', foreground: p.str },
+        { token: 'string.escape', foreground: p.number },
+        { token: 'number', foreground: p.number },
+        { token: 'type', foreground: p.type },
+        { token: 'constant', foreground: p.type },
+        { token: 'predefined', foreground: p.type },
+        { token: 'identifier', foreground: p.ident },
+        { token: 'delimiter', foreground: p.op },
+        { token: 'operator', foreground: p.op }
+      ],
+      colors: {
+        'editor.background': h(p.bg),
+        'editor.foreground': h(p.fg),
+        'editorLineNumber.foreground': h(p.lineNum),
+        'editorLineNumber.activeForeground': h(p.lineNumActive),
+        'editor.lineHighlightBackground': h(p.lineBg),
+        'editor.lineHighlightBorder': '#00000000',
+        'editor.selectionBackground': h(p.sel),
+        'editor.inactiveSelectionBackground': h(p.selInactive),
+        'editor.selectionHighlightBackground': h(p.selHighlight),
+        'editorCursor.foreground': h(p.cursor),
+        'editorIndentGuide.background': h(p.indent),
+        'editorIndentGuide.activeBackground': h(p.indentActive),
+        'editorWidget.background': h(p.widgetBg),
+        'editorWidget.border': h(p.widgetBorder),
+        'editorHoverWidget.background': h(p.widgetBg),
+        'editorHoverWidget.border': h(p.widgetBorder),
+        'editorSuggestWidget.background': h(p.widgetBg),
+        'editorSuggestWidget.border': h(p.widgetBorder),
+        'editorSuggestWidget.foreground': h(p.widgetFg),
+        'editorSuggestWidget.selectedBackground': h(p.widgetSel),
+        'editorSuggestWidget.highlightForeground': h(p.widgetHighlight),
+        'list.hoverBackground': h(p.listHover),
+        'list.activeSelectionBackground': h(p.listActive),
+        'scrollbarSlider.background': h(p.slider),
+        'scrollbarSlider.hoverBackground': h(p.sliderHover),
+        'scrollbarSlider.activeBackground': h(p.sliderActive),
+        'editorBracketMatch.background': h(p.bracketBg),
+        'editorBracketMatch.border': h(p.bracketBorder)
+      }
+    });
+  }
+
+  function setTheme(palette) {
+    if (!palette) return;
+    currentPalette = Object.assign({}, DEFAULT_PALETTE, palette);
+    withMonaco((monaco) => {
+      defineOrionTheme(monaco, currentPalette);
+      monaco.editor.setTheme('OrionTheme');
+    });
+  }
 
   function mount(container, opts) {
     return new Promise((resolve) => {
@@ -396,5 +426,5 @@ window.OrionMonaco = (() => {
     });
   }
 
-  return { mount, isReady: () => ready };
+  return { mount, setTheme, isReady: () => ready };
 })();

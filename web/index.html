@@ -10,22 +10,39 @@
 </head>
 <body>
   <div id="splash" class="splash" aria-hidden="true">
-    <div class="splash-stage">
-      <span class="splash-orbit splash-orbit-a"></span>
-      <span class="splash-orbit splash-orbit-b"></span>
-      <span class="splash-glow"></span>
-      <img class="splash-icon" src="vendor/icons/orion_app_icon.png" alt="">
+    <div class="boot-card" id="bootCard">
+      <canvas class="boot-ascii" id="bootAscii" width="10" height="10"></canvas>
+      <div class="boot-glow"></div>
+      <div class="boot-grid">
+        <div class="boot-head">
+          <div class="boot-title">Opening Orion</div>
+          <div class="boot-subtitle" id="bootSubtitle">Orion for Windows</div>
+        </div>
+        <div class="boot-status" id="bootStatus">
+          <div class="boot-plate"><span class="boot-mark"></span></div>
+          <div class="boot-status-text">
+            <div class="boot-status-heading" id="bootHeading">Starting Orion</div>
+            <div class="boot-status-sub" id="bootStatusSub">This should only take a moment</div>
+          </div>
+        </div>
+        <div class="boot-foot">
+          <div class="boot-track"><span class="boot-fill" id="bootFill"></span></div>
+          <div class="boot-stage" id="bootStage"></div>
+        </div>
+      </div>
     </div>
-    <div class="splash-title">ORION</div>
-    <div class="splash-sub" id="splashStatus">Preparing your workspace</div>
-    <div class="splash-bar"><span></span></div>
   </div>
   <div id="app" class="shell">
+    <div class="ambient-layer" aria-hidden="true">
+      <div class="ambient-glow"></div>
+      <canvas class="ambient-canvas" id="ambientCanvas"></canvas>
+    </div>
     <header class="topbar" id="topbar">
       <div class="topbar-left">
-        <div class="brand"><img class="brand-icon" src="vendor/icons/orion_app_icon.png" alt=""><span>ORION</span></div>
-        <div class="version-pill" id="versionPill">v1.5.6</div>
-        <div class="update-status" id="updateStatus"><span class="dot green"></span><span>Up to date</span></div>
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name">Orion</span>
+        </div>
       </div>
 
       <nav class="nav" id="nav">
@@ -46,6 +63,10 @@
           <span class="si si-tree"></span>
           <span>Explorer</span>
         </button>
+        <button class="nav-item" data-view="accounts">
+          <span class="si si-clipboard"></span>
+          <span>Accounts</span>
+        </button>
         <button class="nav-item" data-view="settings">
           <span class="si si-settings"></span>
           <span>Settings</span>
@@ -57,11 +78,15 @@
       </nav>
 
       <div class="win-controls">
-        <button id="winMin" class="win-btn" title="Hide (Insert)">
-          <span class="si si-minimize"></span>
+        <button id="winMin" class="win-btn" title="Minimize" aria-label="Minimize">
+          <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M0 5h10" stroke="currentColor" stroke-width="1" fill="none"/></svg>
         </button>
-        <button id="winClose" class="win-btn danger" title="Close">
-          <span class="si si-close"></span>
+        <button id="winMax" class="win-btn" title="Maximize" aria-label="Maximize">
+          <svg class="ico-max" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" stroke="currentColor" stroke-width="1" fill="none"/></svg>
+          <svg class="ico-restore" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2.5 2.5V0.5h7v7h-2M0.5 2.5h7v7h-7z" stroke="currentColor" stroke-width="1" fill="none"/></svg>
+        </button>
+        <button id="winClose" class="win-btn danger" title="Close" aria-label="Close">
+          <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M0.5 0.5l9 9M9.5 0.5l-9 9" stroke="currentColor" stroke-width="1" fill="none"/></svg>
         </button>
       </div>
     </header>
@@ -128,17 +153,12 @@
         <section id="view-output" class="view"></section>
         <section id="view-scripts" class="view"></section>
         <section id="view-explorer" class="view"></section>
+        <section id="view-accounts" class="view"></section>
         <section id="view-settings" class="view"></section>
         <section id="view-instances" class="view"></section>
       </main>
     </div>
 
-    <footer class="statusbar">
-      <div class="status-left">ORION</div>
-      <div class="status-center" id="statusPos"></div>
-      <div class="status-right" id="statusVersion">v1.5.6</div>
-      <div class="resize-grip" aria-hidden="true"><i></i><i></i><i></i></div>
-    </footer>
   </div>
 
   <div id="floatingLayer"></div>
@@ -147,7 +167,9 @@
   <script src="vendor/monaco/vs/loader.min.js"></script>
   <script src="vendor/icons/roblox_icon_names.js"></script>
   <script src="data.js"></script>
+  <script src="themes.js"></script>
   <script src="monaco-setup.js"></script>
+  <script src="ascii-bg.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
