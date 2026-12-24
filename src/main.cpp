@@ -99,6 +99,39 @@ fs::path LocalAppData()
     return fs::path(buffer);
 }
 
+fs::path PrivateRobloxRoot()
+{
+    return LocalAppData() / L"Orion" / L"Roblox";
+}
+
+fs::path PrivateRobloxVersionsRoot()
+{
+    return PrivateRobloxRoot() / L"Versions";
+}
+
+bool IsUnderPrivateRobloxRoot(const fs::path& path)
+{
+    std::error_code ec;
+    const fs::path root = PrivateRobloxRoot();
+    const fs::path absRoot = fs::weakly_canonical(root, ec);
+    if (ec)
+        return false;
+    ec.clear();
+    const fs::path absPath = fs::weakly_canonical(path, ec);
+    if (ec)
+        return false;
+    auto rIt = absRoot.begin();
+    auto pIt = absPath.begin();
+    for (; rIt != absRoot.end(); ++rIt, ++pIt)
+    {
+        if (pIt == absPath.end())
+            return false;
+        if (_wcsicmp(rIt->c_str(), pIt->c_str()) != 0)
+            return false;
+    }
+    return true;
+}
+
 fs::path UiDirectory()
 {
     wchar_t path[MAX_PATH]{};
@@ -1719,90 +1752,31 @@ std::wstring LauncherLabelForVersionsRoot(const fs::path& versionsRoot)
     return parent;
 }
 
-// Auto-detects Roblox version folders installed by the official bootstrapper and
-// popular launchers (Bloxstrap, Fishstrap, Froststrap, Voidstrap, Corestrap,
-// Exploitstrap, ...). Launchers keep their own <Launcher>\Versions folder under
-// %LOCALAPPDATA%, or nest it one level deeper (<Launcher>\roblox\Versions), so
-// both layouts are scanned.
+// Orion installs and patches its own private Roblox copy under
+// %LOCALAPPDATA%\Orion\Roblox\Versions. Existing Roblox installs and other
+// launchers on the machine are never detected, selected or patched.
 std::vector<RobloxVersionFolder> DetectRobloxVersionFolders()
 {
     std::vector<RobloxVersionFolder> out;
-    std::vector<fs::path> roots;
-    auto addRoot = [&](const fs::path& root) {
-        std::error_code ec;
-        if (!fs::is_directory(root, ec))
-            return;
-        for (const auto& existing : roots)
-        {
-            std::error_code cmpEc;
-            if (fs::equivalent(existing, root, cmpEc))
-                return;
-        }
-        roots.push_back(root);
-    };
-    const fs::path local = LocalAppData();
-    addRoot(local / L"Roblox" / L"Versions");
-    static const wchar_t* const kKnownLaunchers[] = {
-        L"Bloxstrap", L"Fishstrap", L"Froststrap", L"Voidstrap", L"Corestrap", L"Exploitstrap",
-        L"BloxstrapDev", L"Voltstrap", L"Hydrogen", L"Wave", L"Swiftstrap",
-    };
-    for (const wchar_t* name : kKnownLaunchers)
-        addRoot(local / name / L"Versions");
-    // Generic discovery: any %LOCALAPPDATA%\<name>\Versions,
-    // %LOCALAPPDATA%\<name>\roblox\Versions or %APPDATA%\<name>\Versions.
-    std::vector<fs::path> bases{local};
-    wchar_t appDataBuf[MAX_PATH]{};
-    const DWORD appDataLen = GetEnvironmentVariableW(L"APPDATA", appDataBuf, MAX_PATH);
-    if (appDataLen > 0 && appDataLen < MAX_PATH)
-        bases.emplace_back(appDataBuf);
-    for (const fs::path& base : bases)
+    const fs::path root = PrivateRobloxVersionsRoot();
+    std::error_code ec;
+    if (!fs::is_directory(root, ec))
+        return out;
+    for (const auto& entry : fs::directory_iterator(root, ec))
     {
-        std::error_code ec;
-        if (!fs::is_directory(base, ec))
+        if (ec)
+            break;
+        std::error_code dirEc;
+        if (!entry.is_directory(dirEc))
             continue;
-        for (const auto& entry : fs::directory_iterator(base, ec))
-        {
-            if (ec)
-                break;
-            std::error_code dirEc;
-            if (!entry.is_directory(dirEc))
-                continue;
-            addRoot(entry.path() / L"Versions");
-            std::error_code subEc;
-            for (const auto& sub : fs::directory_iterator(entry.path(), subEc))
-            {
-                if (subEc)
-                    break;
-                std::error_code subDirEc;
-                if (!sub.is_directory(subDirEc))
-                    continue;
-                const std::wstring subName = sub.path().filename().wstring();
-                if (_wcsicmp(subName.c_str(), L"roblox") != 0)
-                    continue;
-                addRoot(sub.path() / L"Versions");
-            }
-        }
-    }
-    for (const fs::path& root : roots)
-    {
-        const std::wstring launcher = LauncherLabelForVersionsRoot(root);
-        std::error_code ec;
-        for (const auto& entry : fs::directory_iterator(root, ec))
-        {
-            if (ec)
-                break;
-            std::error_code dirEc;
-            if (!entry.is_directory(dirEc))
-                continue;
-            const fs::path exe = entry.path() / L"RobloxPlayerBeta.exe";
-            std::error_code exeEc;
-            if (!fs::is_regular_file(exe, exeEc))
-                continue;
-            const auto time = fs::last_write_time(exe, exeEc);
-            if (exeEc)
-                continue;
-            out.push_back(RobloxVersionFolder{entry.path(), exe, time, launcher});
-        }
+        const fs::path exe = entry.path() / L"RobloxPlayerBeta.exe";
+        std::error_code exeEc;
+        if (!fs::is_regular_file(exe, exeEc))
+            continue;
+        const auto time = fs::last_write_time(exe, exeEc);
+        if (exeEc)
+            continue;
+        out.push_back(RobloxVersionFolder{entry.path(), exe, time, L"Orion Private"});
     }
     return out;
 }
@@ -1812,26 +1786,9 @@ extern std::wstring g_emulatorFolderOverride;
 
 std::wstring FindRobloxPlayerExecutable()
 {
-    const auto pids = OrionUI::FindRobloxProcesses();
-    for (DWORD pid : pids)
-    {
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!process)
-            continue;
-        wchar_t image[MAX_PATH]{};
-        DWORD length = MAX_PATH;
-        if (QueryFullProcessImageNameW(process, 0, image, &length))
-        {
-            CloseHandle(process);
-            return image;
-        }
-        CloseHandle(process);
-    }
-    // Prefer the version the user explicitly installed/selected (stored in
-    // %LOCALAPPDATA%\Orion\emulator-folder.txt), then fall back to the newest
-    // Roblox version folder. Paths are always derived from %LOCALAPPDATA%.
+    // Only the private Orion Roblox copy is ever launched or patched.
     LoadEmulatorFolderOverride();
-    if (!g_emulatorFolderOverride.empty())
+    if (!g_emulatorFolderOverride.empty() && IsUnderPrivateRobloxRoot(fs::path(g_emulatorFolderOverride)))
     {
         const fs::path overrideExe = fs::path(g_emulatorFolderOverride) / L"RobloxPlayerBeta.exe";
         std::error_code overrideEc;
@@ -2436,7 +2393,8 @@ void LoadEmulatorFolderOverride()
         return;
     const std::wstring wide = Utf8ToWide(text);
     std::error_code ec;
-    if (fs::is_regular_file(fs::path(wide) / L"RobloxPlayerBeta.exe", ec))
+    if (fs::is_regular_file(fs::path(wide) / L"RobloxPlayerBeta.exe", ec) &&
+        IsUnderPrivateRobloxRoot(fs::path(wide)))
         g_emulatorFolderOverride = wide;
 }
 
@@ -2547,13 +2505,6 @@ std::wstring RunningRobloxImageDir()
 // Must be called with g_emulatorMutex held.
 fs::path FindEmulatorFolderUncached()
 {
-    const std::wstring runningDir = RunningRobloxImageDir();
-    if (!runningDir.empty())
-    {
-        const fs::path dir(runningDir);
-        if (IsEmulatorDllFile(dir / L"RobloxPlayerBeta.dll"))
-            return dir;
-    }
     fs::path best;
     fs::file_time_type bestTime{};
     for (const auto& version : DetectRobloxVersionFolders())
@@ -3394,20 +3345,16 @@ bool HasRunningRobloxProcess()
     return !OrionUI::FindRobloxProcesses().empty();
 }
 
-// The version folder the emulator should be installed into: the folder of a
-// running client, otherwise the newest Roblox version folder with a player exe.
+// The private Roblox version folder the emulator is installed into.
 fs::path FindRobloxInstallTargetFolder()
 {
     LoadEmulatorFolderOverride();
-    if (!g_emulatorFolderOverride.empty())
+    if (!g_emulatorFolderOverride.empty() && IsUnderPrivateRobloxRoot(fs::path(g_emulatorFolderOverride)))
     {
         std::error_code overrideEc;
         if (fs::is_directory(g_emulatorFolderOverride, overrideEc))
             return fs::path(g_emulatorFolderOverride);
     }
-    const std::wstring runningDir = RunningRobloxImageDir();
-    if (!runningDir.empty())
-        return fs::path(runningDir);
     fs::path best;
     fs::file_time_type bestTime{};
     for (const auto& version : DetectRobloxVersionFolders())
@@ -3431,7 +3378,7 @@ void EnsureEmulatorInstalledLocked()
     if (info.folder.empty())
     {
         info.blocked = true;
-        info.message = "Roblox installation was not found. Install Roblox first; attach is disabled until the emulator is installed.";
+        info.message = "Orion private Roblox copy was not found. Run setup to install it.";
         g_emuInstall = info;
         return;
     }
@@ -4186,7 +4133,7 @@ RobloxReinstallResult InstallRobloxVersion(
 
     const std::string initialDisplay = info.displayVersion.empty() ? info.versionFolder : ("v" + info.displayVersion);
     std::error_code ec;
-    const fs::path versionsRoot = LocalAppData() / L"Roblox" / L"Versions";
+    const fs::path versionsRoot = PrivateRobloxVersionsRoot();
     fs::create_directories(versionsRoot, ec);
     const fs::path target = versionsRoot / Utf8ToWide(info.versionFolder);
     const fs::path workDir = LocalAppData() / L"Orion" / L"cache" / (L"roblox-reinstall-" + Utf8ToWide(info.versionFolder));
@@ -4454,9 +4401,9 @@ json BuildRobloxVersionCatalog()
                      latest.source.empty() ? "Roblox" : latest.source, false);
     }
 
-    // Installed builds in the main Roblox folder (%LOCALAPPDATA%\Roblox\Versions).
+    // Installed builds in Orion's private Roblox folder.
     std::error_code ec;
-    const fs::path versionsRoot = LocalAppData() / L"Roblox" / L"Versions";
+    const fs::path versionsRoot = PrivateRobloxVersionsRoot();
     if (fs::is_directory(versionsRoot, ec))
     {
         for (const auto& dir : fs::directory_iterator(versionsRoot, ec))
@@ -4960,9 +4907,23 @@ void HandleWebMessage(const std::string& raw)
             std::string message;
             std::string error;
             bool ok = false;
-            const fs::path target = FindRobloxInstallTargetFolder();
+            fs::path target = FindRobloxInstallTargetFolder();
             if (target.empty())
-                error = "Roblox installation was not found";
+            {
+                RobloxReinstallResult installed = InstallRobloxVersion(
+                    std::string(), [&](const std::string&, const std::string& stageText, int percent) {
+                        progress(percent, stageText);
+                    });
+                if (!installed.ok)
+                    error = installed.error.empty() ? "Could not install the private Roblox copy" : installed.error;
+                else
+                    target = FindRobloxInstallTargetFolder();
+            }
+            if (!error.empty())
+            {
+            }
+            else if (target.empty())
+                error = "Private Roblox installation was not found";
             else if (DownloadEmulatorDllForFolder(target, message, error, true, progress))
             {
                 std::lock_guard<std::recursive_mutex> lock(g_emulatorMutex);
@@ -5082,8 +5043,7 @@ void HandleWebMessage(const std::string& raw)
     else if (type == "emulator:install")
     {
         const int id = msg.value("id", 0);
-        const std::string requestedFolder = msg.value("folder", std::string{});
-        std::thread([id, requestedFolder]() {
+        std::thread([id]() {
             auto progress = [](int percent, const std::string& stageText) {
                 PostEventFromAnyThread(json{{"type", "emulatorUpdate"},
                                             {"action", "progress"},
@@ -5093,27 +5053,24 @@ void HandleWebMessage(const std::string& raw)
             };
             std::string folderError;
             std::string downloadMessage;
-            if (!requestedFolder.empty())
+            fs::path target = FindRobloxInstallTargetFolder();
+            if (target.empty())
             {
-                const fs::path pickedPath = fs::path(Utf8ToWide(requestedFolder));
-                std::error_code folderEc;
-                if (fs::is_regular_file(pickedPath / L"RobloxPlayerBeta.exe", folderEc))
-                {
-                    SaveEmulatorFolderOverride(pickedPath.wstring());
-                    std::string dlError;
-                    if (!DownloadEmulatorDllForFolder(pickedPath, downloadMessage, dlError, false, progress))
-                        folderError = dlError;
-                }
+                progress(1, "Installing a private Roblox copy...");
+                RobloxReinstallResult installed = InstallRobloxVersion(
+                    std::string(), [&](const std::string&, const std::string& message, int percent) {
+                        progress(percent, message);
+                    });
+                if (!installed.ok)
+                    folderError = installed.error.empty() ? "Could not install the private Roblox copy"
+                                                           : installed.error;
                 else
-                    folderError = "RobloxPlayerBeta.exe was not found in that folder";
+                    target = FindRobloxInstallTargetFolder();
             }
-            else
+            if (folderError.empty())
             {
-                const fs::path target = FindRobloxInstallTargetFolder();
                 if (target.empty())
-                {
-                    folderError = "Roblox installation was not found";
-                }
+                    folderError = "The private Roblox installation was not found";
                 else
                 {
                     std::string dlError;
@@ -5124,7 +5081,7 @@ void HandleWebMessage(const std::string& raw)
             json out;
             {
                 std::lock_guard<std::recursive_mutex> lock(g_emulatorMutex);
-                // Force a fresh install pass over the target version folder.
+                // Force a fresh install pass over the private version folder.
                 g_emuInstall = EmuInstallInfo{};
                 EnsureEmulatorInstalledLocked();
                 out = BuildEmulatorHostJson();
@@ -5142,41 +5099,7 @@ void HandleWebMessage(const std::string& raw)
     else if (type == "emulator:choose-folder")
     {
         const int id = msg.value("id", 0);
-        const std::string requestedFolder = msg.value("folder", std::string{});
-        std::wstring picked;
-        std::string error;
-        if (!requestedFolder.empty())
-        {
-            const fs::path requestedPath = fs::path(Utf8ToWide(requestedFolder));
-            std::error_code requestedEc;
-            if (fs::is_regular_file(requestedPath / L"RobloxPlayerBeta.exe", requestedEc))
-                picked = requestedPath.wstring();
-            else
-                error = "RobloxPlayerBeta.exe was not found in that folder";
-        }
-        else
-        {
-            BROWSEINFOW bi{};
-            bi.hwndOwner = App().hwnd;
-            bi.lpszTitle = L"Choose the Roblox version folder (contains RobloxPlayerBeta.exe)";
-            bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-            PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
-            if (pidl)
-            {
-                wchar_t path[MAX_PATH]{};
-                if (SHGetPathFromIDListW(pidl, path))
-                    picked = path;
-                CoTaskMemFree(pidl);
-            }
-        }
-        if (!picked.empty())
-        {
-            std::error_code ec;
-            if (fs::is_regular_file(fs::path(picked) / L"RobloxPlayerBeta.exe", ec))
-                SaveEmulatorFolderOverride(picked);
-            else
-                error = "RobloxPlayerBeta.exe was not found in that folder";
-        }
+        const std::string error = "Orion now installs and patches its own private Roblox copy; selecting an existing Roblox folder is disabled.";
         json out;
         {
             std::lock_guard<std::recursive_mutex> lock(g_emulatorMutex);
@@ -5185,7 +5108,7 @@ void HandleWebMessage(const std::string& raw)
         }
         out["type"] = "emulatorConfig";
         out["id"] = id;
-        out["ok"] = error.empty();
+        out["ok"] = false;
         out["error"] = error;
         PostJsonToWeb(out);
     }

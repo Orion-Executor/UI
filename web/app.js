@@ -306,7 +306,7 @@
     return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   }
 
-  // Icons come from OrionModule's Solar bold-duotone atlas (solar_icons.png)
+  // Icons come from OrionModule's Solar bold atlas (solar_icons.png)
   // so the external UI uses the exact same glyph cells as the internal UI.
   const SI_INDEX = {
     play: 0, code: 1, terminal: 2, settings: 3, delete: 4, clipboard: 5, copy: 6, plus: 7,
@@ -2618,7 +2618,7 @@
           const ri = robloxInstallInfo();
           return '<div class="settings-card padded">' +
             '<div class="card-head-row" style="padding:0 0 10px"><div><div class="card-title">Roblox version installer</div>' +
-            '<div class="card-desc">Downloads the selected Roblox Player build from the official CDN (latest from WEAO) straight into %LOCALAPPDATA%\\Roblox\\Versions. Existing workspace, scripts and emu.ini are kept.</div></div>' +
+            '<div class="card-desc">Downloads the selected Roblox Player build from the official CDN (latest from WEAO) into Orion\'s private %LOCALAPPDATA%\\Orion\\Roblox\\Versions folder. Your existing Roblox installation is never modified.</div></div>' +
             '<span class="emu-badge' + (ri.installed && !ri.busy ? ' idle' : ' off') + '">' + (ri.busy ? 'Installing' : (ri.installed ? 'Installed' : 'Not installed')) + '</span></div>' +
             '<div class="about-row"><span class="k">Installed</span><span class="v">' + esc(ri.label) + '</span></div>' +
             '<div class="about-row rob-settings-row"><span class="k">Version</span><span class="v rob-settings-picker">' + robloxInstallBlockHtml() + '</span></div>' +
@@ -2652,7 +2652,7 @@
         '<div class="about-row"><span class="k">Version</span><span class="v">v' + esc(ver) + '</span></div>' +
         '<div class="about-row"><span class="k">Target Roblox build</span><span class="v">version-c1f9d027352b4852</span></div>' +
         '<div class="about-row"><span class="k">Editor</span><span class="v">Monaco (local bundle)</span></div>' +
-        '<div class="about-row"><span class="k">Icon set</span><span class="v">Solar bold-duotone</span></div>' +
+        '<div class="about-row"><span class="k">Icon set</span><span class="v">Solar bold</span></div>' +
         '<div class="about-foot">Built for the Roblox client by the Orion project.</div></div>';
     }
     content.innerHTML = html;
@@ -5438,7 +5438,6 @@
       state.setup.busy = false;
     }
     renderSetupModal();
-    if (state.setup.step === 'pick') loadSetupFolders();
   }
 
   function closeSetupModal() {
@@ -5469,16 +5468,16 @@
     });
   }
 
-  // Solar icon set (https://solar-icons.dev, Bold Duotone), fetched from the
+  // Solar icon set (https://solar-icons.dev, Bold), fetched from the
   // official Iconify mirror so the setup modal does not reuse the module atlas.
   const SOLAR_ICONS = {
-    'play': '<path fill="currentColor" fill-rule="evenodd" d="M22 12C22 10.9648 21.4695 9.92953 20.4086 9.35258L7.59661 2.38548C5.53435 1.26402 3 2.72368 3 5.0329L3 12H22Z" clip-rule="evenodd"/><path fill="currentColor" d="M7.59662 21.6145L20.4086 14.6474C21.4695 14.0705 22 13.0352 22 12H3L3 18.9671C3 21.2763 5.53435 22.736 7.59662 21.6145Z" opacity=".5"/>',
-    'folder': '<path fill="currentColor" d="M22 14V11.7979C22 9.16554 22 7.84935 21.2305 6.99383C21.1598 6.91514 21.0849 6.84024 21.0062 6.76946C20.1506 6 18.8345 6 16.2021 6H15.8284C14.6747 6 14.0979 6 13.5604 5.84678C13.2651 5.7626 12.9804 5.64471 12.7121 5.49543C12.2237 5.22367 11.8158 4.81578 11 4L10.4497 3.44975C10.1763 3.17633 10.0396 3.03961 9.89594 2.92051C9.27652 2.40704 8.51665 2.09229 7.71557 2.01738C7.52976 2 7.33642 2 6.94975 2C6.06722 2 5.62595 2 5.25839 2.06935C3.64031 2.37464 2.37464 3.64031 2.06935 5.25839C2 5.62595 2 6.06722 2 6.94975V14C2 17.7712 2 19.6569 3.17157 20.8284C4.34315 22 6.22876 22 10 22H14C17.7712 22 19.6569 22 20.8284 20.8284C22 19.6569 22 17.7712 22 14Z" opacity=".5"/><path fill="currentColor" d="M12.25 10C12.25 9.58579 12.5858 9.25 13 9.25H18C18.4142 9.25 18.75 9.58579 18.75 10C18.75 10.4142 18.4142 10.75 18 10.75H13C12.5858 10.75 12.25 10.4142 12.25 10Z"/>',
-    'refresh': '<path fill="currentColor" d="M12.0789 2.25C7.2854 2.25 3.34478 5.913 2.96055 10.5833H2.00002C1.69614 10.5833 1.42229 10.7667 1.30655 11.0477C1.19081 11.3287 1.25606 11.6517 1.47178 11.8657L3.15159 13.5324C3.444 13.8225 3.91567 13.8225 4.20808 13.5324L5.88789 11.8657C6.10361 11.6517 6.16886 11.3287 6.05312 11.0477C5.93738 10.7667 5.66353 10.5833 5.35965 10.5833H4.4668C4.84652 6.75167 8.10479 3.75 12.0789 3.75C14.8484 3.75 17.2727 5.20845 18.6156 7.39279C18.8325 7.74565 19.2944 7.85585 19.6473 7.63892C20.0002 7.42199 20.1104 6.96007 19.8934 6.60721C18.2871 3.99427 15.3873 2.25 12.0789 2.25Z"/><path fill="currentColor" d="M20.8412 10.4666C20.5491 10.1778 20.0789 10.1778 19.7868 10.4666L18.1005 12.1333C17.8842 12.3471 17.8185 12.6703 17.934 12.9517C18.0496 13.233 18.3236 13.4167 18.6278 13.4167H19.5269C19.1456 17.2462 15.876 20.25 11.8828 20.25C9.10034 20.25 6.66595 18.7903 5.31804 16.6061C5.10051 16.2536 4.63841 16.1442 4.28591 16.3618C3.93342 16.5793 3.82401 17.0414 4.04154 17.3939C5.65416 20.007 8.56414 21.75 11.8828 21.75C16.6907 21.75 20.6476 18.0892 21.0332 13.4167H22.0002C22.3044 13.4167 22.5784 13.233 22.694 12.9517C22.8096 12.6703 22.7438 12.3471 22.5275 12.1333L20.8412 10.4666Z" opacity=".5"/>',
-    'close-circle': '<path fill="currentColor" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" opacity=".5"/><path fill="currentColor" d="M8.96967 8.96967C9.26256 8.67678 9.73744 8.67678 10.0303 8.96967L12 10.9394L13.9697 8.96969C14.2626 8.6768 14.7374 8.6768 15.0303 8.96969C15.3232 9.26258 15.3232 9.73746 15.0303 10.0304L13.0607 12L15.0303 13.9696C15.3232 14.2625 15.3232 14.7374 15.0303 15.0303C14.7374 15.3232 14.2625 15.3232 13.9696 15.0303L12 13.0607L10.0304 15.0303C9.73746 15.3232 9.26258 15.3232 8.96969 15.0303C8.6768 14.7374 8.6768 14.2626 8.96969 13.9697L10.9394 12L8.96967 10.0303C8.67678 9.73744 8.67678 9.26256 8.96967 8.96967Z"/>',
-    'check-circle': '<path fill="currentColor" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" opacity=".5"/><path fill="currentColor" d="M16.0303 8.96967C16.3232 9.26256 16.3232 9.73744 16.0303 10.0303L11.0303 15.0303C10.7374 15.3232 10.2626 15.3232 9.96967 15.0303L7.96967 13.0303C7.67678 12.7374 7.67678 12.2626 7.96967 11.9697C8.26256 11.6768 8.73744 11.6768 9.03033 11.9697L10.5 13.4393L12.7348 11.2045L14.9697 8.96967C15.2626 8.67678 15.7374 8.67678 16.0303 8.96967Z"/>',
-    'download': '<g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M3 14.25C3.41421 14.25 3.75 14.5858 3.75 15C3.75 16.4354 3.75159 17.4365 3.85315 18.1919C3.9518 18.9257 4.13225 19.3142 4.40901 19.591C4.68577 19.8678 5.07435 20.0482 5.80812 20.1469C6.56347 20.2484 7.56459 20.25 9 20.25H15C16.4354 20.25 17.4365 20.2484 18.1919 20.1469C18.9257 20.0482 19.3142 19.8678 19.591 19.591C19.8678 19.3142 20.0482 18.9257 20.1469 18.1919C20.2484 17.4365 20.25 16.4354 20.25 15C20.25 14.5858 20.5858 14.25 21 14.25C21.4142 14.25 21.75 14.5858 21.75 15V15.0549C21.75 16.4225 21.75 17.5248 21.6335 18.3918C21.5125 19.2919 21.2536 20.0497 20.6517 20.6516C20.0497 21.2536 19.2919 21.5125 18.3918 21.6335C17.5248 21.75 16.4225 21.75 15.0549 21.75H8.94513C7.57754 21.75 6.47522 21.75 5.60825 21.6335C4.70814 21.5125 3.95027 21.2536 3.34835 20.6517C2.74643 20.0497 2.48754 19.2919 2.36652 18.3918C2.24996 17.5248 2.24998 16.4225 2.25 15.0549C2.25 15.0366 2.25 15.0183 2.25 15C2.25 14.5858 2.58579 14.25 3 14.25Z" opacity=".5"/><path d="M12 16.75C12.2106 16.75 12.4114 16.6615 12.5535 16.5061L16.5535 12.1311C16.833 11.8254 16.8118 11.351 16.5061 11.0715C16.2004 10.792 15.726 10.8132 15.4465 11.1189L12.75 14.0682V3C12.75 2.58579 12.4142 2.25 12 2.25C11.5858 2.25 11.25 2.58579 11.25 3V14.0682L8.55353 11.1189C8.27403 10.8132 7.79963 10.792 7.49393 11.0715C7.18823 11.351 7.16698 11.8254 7.44648 12.1311L11.4465 16.5061C11.5886 16.6615 11.7894 16.75 12 16.75Z"/></g>',
-    'arrow-right': '<path fill="currentColor" fill-rule="evenodd" d="M3.25 12C3.25 11.5858 3.58579 11.25 4 11.25H13.25V12.75H4C3.58579 12.75 3.25 12.4142 3.25 12Z" clip-rule="evenodd" opacity=".5"/><path fill="currentColor" d="M13.25 12.75V18C13.25 18.3034 13.4327 18.5768 13.713 18.6929C13.9932 18.809 14.3158 18.7449 14.5303 18.5304L20.5303 12.5304C20.671 12.3897 20.75 12.1989 20.75 12C20.75 11.8011 20.671 11.6103 20.5303 11.4697L14.5303 5.46969C14.3158 5.25519 13.9932 5.19103 13.713 5.30711C13.4327 5.4232 13.25 5.69668 13.25 6.00002V11.25V12.75Z"/>',
+    'play': '<path fill="currentColor" d="M20.4086 9.35258C22.5305 10.5065 22.5305 13.4935 20.4086 14.6474L7.59662 21.6145C5.53435 22.736 3 21.2763 3 18.9671L3 5.0329C3 2.72368 5.53435 1.26402 7.59661 2.38548L20.4086 9.35258Z"/>',
+    'folder': '<path fill="currentColor" fill-rule="evenodd" d="M2.06935 5.25839C2 5.62595 2 6.06722 2 6.94975V14C2 17.7712 2 19.6569 3.17157 20.8284C4.34315 22 6.22876 22 10 22H14C17.7712 22 19.6569 22 20.8284 20.8284C22 19.6569 22 17.7712 22 14V11.7979C22 9.16554 22 7.84935 21.2305 6.99383C21.1598 6.91514 21.0849 6.84024 21.0062 6.76946C20.1506 6 18.8345 6 16.2021 6H15.8284C14.6747 6 14.0979 6 13.5604 5.84678C13.2651 5.7626 12.9804 5.64471 12.7121 5.49543C12.2237 5.22367 11.8158 4.81578 11 4L10.4497 3.44975C10.1763 3.17633 10.0396 3.03961 9.89594 2.92051C9.27652 2.40704 8.51665 2.09229 7.71557 2.01738C7.52976 2 7.33642 2 6.94975 2C6.06722 2 5.62595 2 5.25839 2.06935C3.64031 2.37464 2.37464 3.64031 2.06935 5.25839ZM12.25 10C12.25 9.58579 12.5858 9.25 13 9.25H18C18.4142 9.25 18.75 9.58579 18.75 10C18.75 10.4142 18.4142 10.75 18 10.75H13C12.5858 10.75 12.25 10.4142 12.25 10Z" clip-rule="evenodd"/>',
+    'refresh': '<path fill="currentColor" d="M12.0789 2.25C7.28537 2.25 3.34474 5.913 2.96052 10.5833H1.99999C1.69611 10.5833 1.42226 10.7667 1.30652 11.0477C1.19078 11.3287 1.25603 11.6517 1.47175 11.8657L3.15156 13.5324C3.44397 13.8225 3.91564 13.8225 4.20805 13.5324L5.88786 11.8657C6.10358 11.6517 6.16883 11.3287 6.05309 11.0477C5.93735 10.7667 5.6635 10.5833 5.35961 10.5833H4.46677C4.84649 6.75167 8.10476 3.75 12.0789 3.75C14.8484 3.75 17.2727 5.20845 18.6156 7.39279C18.8325 7.74565 19.2944 7.85585 19.6473 7.63892C20.0001 7.42199 20.1103 6.96007 19.8934 6.60721C18.287 3.99427 15.3873 2.25 12.0789 2.25Z"/><path fill="currentColor" d="M20.8411 10.4666C20.5489 10.1778 20.0788 10.1778 19.7867 10.4666L18.1004 12.1333C17.8841 12.3471 17.8183 12.6703 17.9339 12.9517C18.0495 13.233 18.3235 13.4167 18.6277 13.4167H19.5268C19.1455 17.2462 15.8759 20.25 11.8827 20.25C9.10023 20.25 6.66583 18.7903 5.31793 16.6061C5.10039 16.2536 4.6383 16.1442 4.2858 16.3618C3.93331 16.5793 3.8239 17.0414 4.04143 17.3939C5.65404 20.007 8.56403 21.75 11.8827 21.75C16.6906 21.75 20.6474 18.0892 21.0331 13.4167H22.0001C22.3043 13.4167 22.5783 13.233 22.6939 12.9517C22.8094 12.6703 22.7437 12.3471 22.5273 12.1333L20.8411 10.4666Z"/>',
+    'close-circle': '<path fill="currentColor" fill-rule="evenodd" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12ZM8.96963 8.96965C9.26252 8.67676 9.73739 8.67676 10.0303 8.96965L12 10.9393L13.9696 8.96967C14.2625 8.67678 14.7374 8.67678 15.0303 8.96967C15.3232 9.26256 15.3232 9.73744 15.0303 10.0303L13.0606 12L15.0303 13.9696C15.3232 14.2625 15.3232 14.7374 15.0303 15.0303C14.7374 15.3232 14.2625 15.3232 13.9696 15.0303L12 13.0607L10.0303 15.0303C9.73742 15.3232 9.26254 15.3232 8.96965 15.0303C8.67676 14.7374 8.67676 14.2625 8.96965 13.9697L10.9393 12L8.96963 10.0303C8.67673 9.73742 8.67673 9.26254 8.96963 8.96965Z" clip-rule="evenodd"/>',
+    'check-circle': '<path fill="currentColor" fill-rule="evenodd" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12ZM16.0303 8.96967C16.3232 9.26256 16.3232 9.73744 16.0303 10.0303L11.0303 15.0303C10.7374 15.3232 10.2626 15.3232 9.96967 15.0303L7.96967 13.0303C7.67678 12.7374 7.67678 12.2626 7.96967 11.9697C8.26256 11.6768 8.73744 11.6768 9.03033 11.9697L10.5 13.4393L12.7348 11.2045L14.9697 8.96967C15.2626 8.67678 15.7374 8.67678 16.0303 8.96967Z" clip-rule="evenodd"/>',
+    'download': '<path fill="currentColor" fill-rule="evenodd" d="M12 1.25C11.5858 1.25 11.25 1.58579 11.25 2V12.9726L9.56944 11.0119C9.29988 10.6974 8.8264 10.661 8.51191 10.9306C8.19741 11.2001 8.16099 11.6736 8.43056 11.9881L11.4306 15.4881C11.573 15.6543 11.7811 15.75 12 15.75C12.2189 15.75 12.427 15.6543 12.5694 15.4881L15.5694 11.9881C15.839 11.6736 15.8026 11.2001 15.4881 10.9306C15.1736 10.661 14.7001 10.6974 14.4306 11.0119L12.75 12.9726L12.75 2C12.75 1.58579 12.4142 1.25 12 1.25Z" clip-rule="evenodd"/><path fill="currentColor" d="M14.25 9V9.37828C14.9836 9.11973 15.8312 9.2491 16.4642 9.79167C17.4077 10.6004 17.517 12.0208 16.7083 12.9643L13.7083 16.4643C13.2808 16.963 12.6568 17.25 12 17.25C11.3431 17.25 10.7191 16.963 10.2916 16.4643L7.29163 12.9643C6.48293 12.0208 6.5922 10.6004 7.53568 9.79167C8.16868 9.2491 9.01637 9.11973 9.74996 9.37828V9H8C5.17157 9 3.75736 9 2.87868 9.87868C2 10.7574 2 12.1716 2 15V16C2 18.8284 2 20.2426 2.87868 21.1213C3.75736 22 5.17157 22 7.99999 22H16C18.8284 22 20.2426 22 21.1213 21.1213C22 20.2426 22 18.8284 22 16V15C22 12.1716 22 10.7574 21.1213 9.87868C20.2426 9 18.8284 9 16 9H14.25Z"/>',
+    'arrow-right': '<path fill="currentColor" d="M4 11.25C3.58579 11.25 3.25 11.5858 3.25 12C3.25 12.4142 3.58579 12.75 4 12.75H13.25V18C13.25 18.3034 13.4327 18.5768 13.713 18.6929C13.9932 18.809 14.3158 18.7449 14.5303 18.5304L20.5303 12.5304C20.671 12.3897 20.75 12.1989 20.75 12C20.75 11.8011 20.671 11.6103 20.5303 11.4697L14.5303 5.46969C14.3158 5.25519 13.9932 5.19103 13.713 5.30711C13.4327 5.4232 13.25 5.69668 13.25 6.00002V11.25H4Z"/>',
   };
   function sol(name, cls) {
     const body = SOLAR_ICONS[name];
@@ -5525,28 +5524,12 @@
     const selected = st.folders.find((f) => f.folder === st.selected) || null;
     let body = '';
     if (st.step === 'pick') {
-      let listHtml = '';
-      if (st.loading) listHtml = '<div class="setup-empty">Scanning Roblox installations...</div>';
-      else if (!st.folders.length) listHtml = '<div class="setup-empty">No Roblox installation found. Install Roblox or choose its Versions folder manually.</div>';
-      else {
-        listHtml = '<div class="setup-folders">' + st.folders.map((f) => {
-          const on = f.folder === st.selected;
-          return '<button class="setup-folder' + (on ? ' selected' : '') + '" data-setup-folder="' + esc(f.folder) + '">' +
-            '<span class="setup-radio' + (on ? ' on' : '') + '"></span>' +
-            setupLauncherTile(f.launcher || 'Roblox') +
-            '<span class="setup-folder-info"><span class="setup-folder-top"><span class="setup-launcher">' + esc(f.launcher || 'Roblox') + '</span>' +
-            (f.emulatorInstalled ? '<span class="setup-badge">Emulator installed</span>' : '') + '</span>' +
-            '<span class="setup-folder-sub">' + esc(f.folderName || '') + ' \u00b7 ' + esc(f.folder || '') + '</span></span></button>';
-        }).join('') + '</div>';
-      }
-      body = setupHeadHtml(sol('folder', 'sol-20'), 'Set up Orion', 'Choose the Roblox installation to install into. Roblox and popular launchers are detected automatically.') +
-        listHtml +
+      body = setupHeadHtml(sol('folder', 'sol-20'), 'Set up Orion', 'Orion installs its own private Roblox copy under %LOCALAPPDATA%\\Orion\\Roblox and patches that copy. Your existing Roblox installation is never modified.') +
+        '<div class="setup-install-note">Latest Windows Player build from WEAO / Roblox CDN. Download size is roughly 200 MB on first setup.</div>' +
         '<div class="setup-actions">' +
-          '<button class="browser-btn" data-setup-action="browse">' + sol('folder', 'sol-14') + ' Browse folder...</button>' +
-          '<button class="browser-btn" data-setup-action="refresh">' + sol('refresh', 'sol-14') + ' Refresh</button>' +
           '<div class="spacer"></div>' +
           '<button class="browser-btn" data-setup-action="close">' + sol('close-circle', 'sol-14') + ' Cancel</button>' +
-          '<button class="browser-btn primary" data-setup-action="continue"' + (!st.selected || st.loading ? ' disabled' : '') + '>' + sol('arrow-right', 'sol-14') + ' Continue</button>' +
+          '<button class="browser-btn primary" data-setup-action="continue">' + sol('download', 'sol-14') + ' Install private Roblox</button>' +
         '</div>';
     } else if (st.step === 'install') {
       body = setupHeadHtml(sol('download', 'sol-20'), 'Installing into ' + (selected ? (selected.launcher || 'Roblox') : 'Roblox'),
@@ -5581,7 +5564,7 @@
     st.step = 'install';
     st.error = '';
     st.emuState = 'busy';
-    st.emuMsg = 'Preparing emulator download...';
+    st.emuMsg = 'Installing private Roblox copy...';
     st.emuProgress = 0;
     st.modProgress = 0;
     st.modState = 'idle';
@@ -5596,7 +5579,7 @@
       renderSetupModal();
       refreshUpdateViews();
     };
-    rpc('emulator:install', { folder: st.selected }, 180000).then((res) => {
+    rpc('emulator:install', {}, 900000).then((res) => {
       integ.emulatorProgress = Object.assign({}, integ.emulatorProgress || {}, { busy: false, percent: 100 });
       const ok = !!(res && res.ok && res.installed && !res.blocked);
       st.emuState = ok ? 'ok' : 'error';
@@ -5678,7 +5661,6 @@
       else if (a === 'refresh') loadSetupFolders();
       else if (a === 'continue') {
         if (st.step === 'pick') {
-          if (!st.selected) return;
           st.step = 'install';
           st.emuState = 'idle';
           st.modState = 'idle';
