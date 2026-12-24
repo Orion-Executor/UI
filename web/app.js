@@ -2645,7 +2645,7 @@
       // groups are rendered right after DOM insertion so search input keeps focus
       setTimeout(renderBlocklistGroups, 0);
     } else if (tab.id === 'about') {
-      const ver = state.version || '1.6.1';
+      const ver = state.version || '1.6.2';
       html += '<div class="section-label">ABOUT</div><div class="settings-card padded">' +
         '<div class="about-hero"><div class="about-mark" style="background:transparent;padding:0"><img class="about-mark-img" src="vendor/icons/orion_logo.png" alt="Orion"></div><div><div class="about-title">Orion v' + esc(ver) + '</div>' +
         '<div class="about-sub">Built for the Roblox client</div></div></div>' +
@@ -5955,7 +5955,7 @@
   function renderHome() {
     const root = $('view-home');
     if (!root) return;
-    const ver = state.version || '1.6.1';
+    const ver = state.version || '1.6.2';
     const rejoinChoice = homeRejoinAccount();
     const acc = rejoinChoice.account || (Array.isArray(state.accounts) && state.accounts[0]) || null;
     const accName = acc ? (acc.displayName || acc.username || 'Account') : 'Guest';
@@ -6839,7 +6839,7 @@
       const statusSub = $('bootStatusSub');
       const stage = $('bootStage');
       const fill = $('bootFill');
-      if (subtitle) subtitle.textContent = 'Orion for Windows   ·   version ' + (state.version || '1.6.1');
+      if (subtitle) subtitle.textContent = 'Orion for Windows   ·   version ' + (state.version || '1.6.2');
       const bootCanvas = $('bootAscii');
       if (bootCanvas && window.OrionAscii) {
         window.OrionAscii.create(bootCanvas, {

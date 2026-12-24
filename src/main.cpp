@@ -2777,7 +2777,7 @@ bool SplitHttpsUrl(const std::string& url, std::wstring& host, std::wstring& pat
     return true;
 }
 
-// Module.dll embeds its VersionLabel ("v1.6.1") as a null-terminated string;
+// Module.dll embeds its VersionLabel ("v1.6.2") as a null-terminated string;
 // read it straight from the file so update checks work while Roblox is closed.
 std::string ReadModuleDllVersionFromFile(const fs::path& path)
 {
