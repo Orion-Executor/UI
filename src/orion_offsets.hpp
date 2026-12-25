@@ -5,13 +5,13 @@
 // injecting Orion Module.dll.
 //
 // Source: OrionModule client offsets + vexor.wtf dump for
-// version-c1f9d027352b4852 (0.751.0.7511602) - only the values needed for the
+// version-52ce6b53b208434f (0.751.0.7511605) - only the values needed for the
 // external LocalPlayer finder are kept here.
 #include <cstdint>
 
 namespace OrionOffsets
 {
-inline constexpr const char* ClientVersion = "version-c1f9d027352b4852";
+inline constexpr const char* ClientVersion = "version-52ce6b53b208434f";
 
 // FakeDataModel pointer RVA inside RobloxPlayerBeta.exe
 inline constexpr uintptr_t FakeDataModelPointer = 0x940D350;
