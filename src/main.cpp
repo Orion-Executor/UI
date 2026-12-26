@@ -714,7 +714,7 @@ WinHttpAttemptResult WinHttpHttpsAttempt(DWORD accessType, const wchar_t* method
         result.error = "WinHttpOpenRequest failed";
         return result;
     }
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
     bool hasCustomUserAgent = false;
     if (extraHeaders)
@@ -885,42 +885,123 @@ bool WinHttpHttpsRequest(const wchar_t* method, const std::wstring& hostName, co
                          const std::string& body, const wchar_t* extraHeaders, std::string& response, std::string& error,
                          const std::function<void(uint64_t, uint64_t)>& onProgress = {})
 {
-    // WinHTTP's automatic proxy (WPAD/PAC) can time out even when the configured
-    // proxy / direct connection works (WinHTTP error 12002). Try the default
-    // configuration first, then automatic, then a direct connection.
-    static const DWORD kModes[] = {WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                   WINHTTP_ACCESS_TYPE_NO_PROXY};
-    WinHttpAttemptResult last;
-    bool haveLast = false;
-    for (DWORD mode : kModes)
+    auto stripSensitiveHeaders = [](std::wstring headers)
     {
-        WinHttpAttemptResult attempt = WinHttpHttpsAttempt(mode, method, hostName, path, body, extraHeaders, onProgress);
-        if (attempt.ok)
+        std::wstring out;
+        size_t pos = 0;
+        while (pos < headers.size())
         {
-            response = std::move(attempt.data);
-            error.clear();
-            return true;
+            size_t nl = headers.find(L"\r\n", pos);
+            const std::wstring line = headers.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos);
+            pos = nl == std::wstring::npos ? headers.size() : nl + 2;
+            std::wstring lower = line;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+            if (lower.rfind(L"cookie", 0) == 0 || lower.rfind(L"auth", 0) == 0 ||
+                lower.rfind(L"x-csrf-token", 0) == 0)
+                continue;
+            out += line;
+            out += L"\r\n";
         }
-        // A real HTTP response (403 rate limit, 404, ...) means the network path
-        // works; only retry on transport / proxy / TLS failures.
-        if (attempt.gotResponse)
+        return out;
+    };
+    std::wstring host = hostName;
+    std::wstring reqPath = path;
+    std::wstring headers = extraHeaders ? extraHeaders : L"";
+    std::string methodUtf8 = WideToUtf8(method);
+    for (int redirect = 0; redirect < 6; ++redirect)
+    {
+        static const DWORD kModes[] = {WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                       WINHTTP_ACCESS_TYPE_NO_PROXY};
+        WinHttpAttemptResult last;
+        bool haveLast = false;
+        bool follow = false;
+        std::wstring nextHost, nextPath;
+        for (DWORD mode : kModes)
         {
+            WinHttpAttemptResult attempt = WinHttpHttpsAttempt(
+                mode, Utf8ToWide(methodUtf8).c_str(), host, reqPath, body,
+                headers.empty() ? nullptr : headers.c_str(), onProgress);
+            if (attempt.ok)
+            {
+                response = std::move(attempt.data);
+                error.clear();
+                return true;
+            }
+            if (attempt.gotResponse && (attempt.status == 301 || attempt.status == 302 || attempt.status == 303 ||
+                                        attempt.status == 307 || attempt.status == 308) &&
+                !HttpHeaderValue(attempt.headers, "Location").empty())
+            {
+                const std::string loc = HttpHeaderValue(attempt.headers, "Location");
+                const std::wstring wloc = Utf8ToWide(loc);
+                std::wstring url = wloc;
+                if (url.rfind(L"//", 0) == 0)
+                    url = L"https:" + url;
+                if (url.rfind(L"http://", 0) == 0)
+                {
+                    error = "Refused insecure redirect";
+                    return false;
+                }
+                if (url.rfind(L"https://", 0) == 0)
+                {
+                    const std::wstring rest = url.substr(8);
+                    const size_t slash = rest.find(L'/');
+                    nextHost = slash == std::wstring::npos ? rest : rest.substr(0, slash);
+                    nextPath = slash == std::wstring::npos ? L"/" : rest.substr(slash);
+                }
+                else if (!url.empty() && url[0] == L'/')
+                {
+                    nextHost = host;
+                    nextPath = url;
+                }
+                else
+                {
+                    error = "Refused relative redirect target";
+                    return false;
+                }
+                const size_t colon = nextHost.find(L':');
+                if (colon != std::wstring::npos)
+                    nextHost.resize(colon);
+                if (nextHost.empty() || _wcsicmp(nextHost.c_str(), L"localhost") == 0 ||
+                    nextHost.rfind(L"127.", 0) == 0 || nextHost == L"[::1]")
+                {
+                    error = "Refused loopback redirect";
+                    return false;
+                }
+                if (_wcsicmp(nextHost.c_str(), host.c_str()) != 0)
+                    headers = stripSensitiveHeaders(headers);
+                if (attempt.status == 301 || attempt.status == 302 || attempt.status == 303)
+                    methodUtf8 = "GET";
+                follow = true;
+                break;
+            }
+            if (attempt.gotResponse)
+            {
+                last = std::move(attempt);
+                haveLast = true;
+                break;
+            }
             last = std::move(attempt);
             haveLast = true;
-            break;
         }
-        last = std::move(attempt);
-        haveLast = true;
-    }
-    response.clear();
-    if (!haveLast)
-    {
-        error = "Request to " + WideToUtf8(hostName) + " failed";
+        if (follow)
+        {
+            host = nextHost;
+            reqPath = nextPath;
+            continue;
+        }
+        response.clear();
+        if (!haveLast)
+        {
+            error = "Request to " + WideToUtf8(hostName) + " failed";
+            return false;
+        }
+        error = last.error.empty() ? ("Request to " + WideToUtf8(hostName) + " failed") : last.error;
+        if (last.winError != 0 && last.error.rfind("HTTP ", 0) != 0)
+            error += " (WinHTTP error " + std::to_string(last.winError) + ")";
         return false;
     }
-    error = last.error.empty() ? ("Request to " + WideToUtf8(hostName) + " failed") : last.error;
-    if (last.winError != 0 && last.error.rfind("HTTP ", 0) != 0)
-        error += " (WinHTTP error " + std::to_string(last.winError) + ")";
+    error = "Too many redirects";
     return false;
 }
 
@@ -1519,6 +1600,8 @@ json LoadSavedAccounts()
     return list;
 }
 
+bool WriteAccountCookieFile(const fs::path& path, const std::string& cookie);
+
 bool SaveAccountFromCookie(const json& msg, std::string& error)
 {
     const std::string username = msg.value("username", std::string{});
@@ -1571,7 +1654,7 @@ bool SaveAccountFromCookie(const json& msg, std::string& error)
         error = "Could not read the .ROBLOSECURITY cookie from RobloxCookies.dat (log into Roblox first)";
         return false;
     }
-    if (!WriteFileText(cookieDst, cookie))
+    if (!WriteAccountCookieFile(cookieDst, cookie))
     {
         error = "Could not save the account cookie";
         return false;
@@ -1617,6 +1700,90 @@ std::string SanitizeRobloxCookie(const std::string& raw)
 // Saved account cookies are stored as the raw .ROBLOSECURITY value, but older
 // builds copied RobloxCookies.dat (JSON + DPAPI blob) into the .dat file. Read
 // both formats transparently so existing accounts keep working.
+std::string Base64Encode(const std::string& in)
+{
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < in.size(); i += 3)
+    {
+        const unsigned v = (static_cast<unsigned char>(in[i]) << 16) |
+                           ((i + 1 < in.size() ? static_cast<unsigned char>(in[i + 1]) : 0) << 8) |
+                           (i + 2 < in.size() ? static_cast<unsigned char>(in[i + 2]) : 0);
+        out.push_back(tbl[(v >> 18) & 63]);
+        out.push_back(tbl[(v >> 12) & 63]);
+        out.push_back(i + 1 < in.size() ? tbl[(v >> 6) & 63] : '=');
+        out.push_back(i + 2 < in.size() ? tbl[v & 63] : '=');
+    }
+    return out;
+}
+
+std::string Base64Decode(const std::string& in)
+{
+    static int table[256];
+    static bool init = false;
+    if (!init)
+    {
+        std::fill(std::begin(table), std::end(table), -1);
+        const char* chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i)
+            table[static_cast<unsigned char>(chars[i])] = i;
+        init = true;
+    }
+    std::string out;
+    int val = 0, bits = -8;
+    for (unsigned char c : in)
+    {
+        if (table[c] == -1)
+            continue;
+        val = (val << 6) + table[c];
+        bits += 6;
+        if (bits >= 0)
+        {
+            out.push_back(static_cast<char>((val >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
+bool ProtectCookieText(const std::string& cookie, std::string& out)
+{
+    if (cookie.empty() || cookie.size() > 8192)
+        return false;
+    DATA_BLOB in{static_cast<DWORD>(cookie.size()), reinterpret_cast<BYTE*>(const_cast<char*>(cookie.data()))};
+    DATA_BLOB enc{};
+    if (!CryptProtectData(&in, L"OrionAccountCookie", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &enc))
+        return false;
+    out = "DPAPI1:" + Base64Encode(std::string(reinterpret_cast<const char*>(enc.pbData), enc.cbData));
+    LocalFree(enc.pbData);
+    return true;
+}
+
+bool UnprotectCookieText(const std::string& stored, std::string& out)
+{
+    if (stored.rfind("DPAPI1:", 0) != 0)
+        return false;
+    const std::string blob = Base64Decode(stored.substr(7));
+    if (blob.empty())
+        return false;
+    DATA_BLOB in{static_cast<DWORD>(blob.size()), reinterpret_cast<BYTE*>(const_cast<char*>(blob.data()))};
+    DATA_BLOB dec{};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &dec))
+        return false;
+    out.assign(reinterpret_cast<const char*>(dec.pbData), dec.cbData);
+    LocalFree(dec.pbData);
+    return true;
+}
+
+bool WriteAccountCookieFile(const fs::path& path, const std::string& cookie)
+{
+    std::string protectedText;
+    if (!ProtectCookieText(cookie, protectedText))
+        return false;
+    return WriteFileText(path, protectedText);
+}
+
 std::string AccountCookieFromFile(const fs::path& path)
 {
     std::error_code ec;
@@ -1625,6 +1792,13 @@ std::string AccountCookieFromFile(const fs::path& path)
     std::string raw;
     if (!ReadFileText(path, raw) || raw.empty())
         return {};
+    if (raw.rfind("DPAPI1:", 0) == 0)
+    {
+        std::string decrypted;
+        if (!UnprotectCookieText(raw, decrypted))
+            return {};
+        return SanitizeRobloxCookie(decrypted);
+    }
     const size_t first = raw.find_first_not_of(" \t\r\n");
     if (first != std::string::npos && raw[first] == '{')
     {
@@ -1697,7 +1871,7 @@ bool AddAccountFromCookie(const std::string& rawCookie, json& outAccount, std::s
         error = "Could not create the accounts folder";
         return false;
     }
-    if (!WriteFileText(folder / (Utf8ToWide(id) + L".dat"), cookie))
+    if (!WriteAccountCookieFile(folder / (Utf8ToWide(id) + L".dat"), cookie))
     {
         error = "Could not save the account cookie";
         return false;
@@ -1946,7 +2120,7 @@ bool FetchAuthTicketForAccount(const std::string& id, std::string& cookie, std::
         cookie = jarCookie;
         if (FetchRobloxAuthTicket(cookie, ticket, rotated, error))
         {
-            WriteFileText(AccountsFolder() / (Utf8ToWide(id) + L".dat"), cookie);
+            WriteAccountCookieFile(AccountsFolder() / (Utf8ToWide(id) + L".dat"), cookie);
             return true;
         }
     }
@@ -2088,7 +2262,7 @@ bool LaunchSavedAccounts(const std::vector<std::string>& ids, uint64_t placeId, 
         const fs::path accountCookie = folder / (Utf8ToWide(id) + L".dat");
         if (!rotated.empty() && rotated != cookie)
         {
-            WriteFileText(accountCookie, rotated);
+            WriteAccountCookieFile(accountCookie, rotated);
             cookie = rotated;
         }
         if (!LaunchRobloxWithTicket(exe, ticket, placeId, jobId))
@@ -5799,8 +5973,7 @@ class ControllerCreatedHandler final : public HandlerBase<ICoreWebView2CreateCor
 
 static bool IsTrustedAppUrl(const std::wstring& url)
 {
-    return url.rfind(L"https://orion.local/", 0) == 0 || url.rfind(L"https://getorion.pages.dev/", 0) == 0 ||
-           url == L"https://getorion.pages.dev";
+    return url.rfind(L"https://orion.local/", 0) == 0;
 }
 
 class WebMessageHandler final : public HandlerBase<ICoreWebView2WebMessageReceivedEventHandler>
@@ -5813,13 +5986,12 @@ class WebMessageHandler final : public HandlerBase<ICoreWebView2WebMessageReceiv
         // Only the local embedded UI may call host RPCs; a remote page or an
         // injected string must never reach accounts:copy-cookie.
         LPWSTR source = nullptr;
-        if (SUCCEEDED(args->get_Source(&source)) && source)
-        {
-            const std::wstring src(source);
-            CoTaskMemFree(source);
-            if (!IsTrustedAppUrl(src))
-                return S_OK;
-        }
+        if (FAILED(args->get_Source(&source)) || !source)
+            return S_OK;
+        const std::wstring src(source);
+        CoTaskMemFree(source);
+        if (!IsTrustedAppUrl(src))
+            return S_OK;
         LPWSTR raw = nullptr;
         if (SUCCEEDED(args->get_WebMessageAsJson(&raw)) && raw)
         {
