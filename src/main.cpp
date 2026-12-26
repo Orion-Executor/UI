@@ -2309,10 +2309,159 @@ json BrowserFetchScriptBlox(const std::string& query, int page, std::string& err
                              {"executes", getInt(item, "executes")},
                              {"description", getString(item, "description")},
                              {"createdAt", getString(item, "createdAt")},
+                             {"provider", "ScriptBlox"},
+                             {"source_url", slug.empty() ? std::string{} : "https://scriptblox.com/raw/" + slug},
                              {"verified", getBool(item, "verified")},
                              {"key", isKey},
                              {"keyless", keyless},
                              {"patched", getBool(item, "isPatched")}});
+    }
+    auto appendProvider = [&](const json& incoming, int& pagesOut)
+    {
+        pagesOut = 1;
+    };
+    (void)appendProvider;
+    // RScripts
+    {
+        const std::string path = "/api/v2/scripts?page=" + std::to_string(page) +
+                                 "&orderBy=date&sort=desc" +
+                                 (query.empty() ? std::string{} : ("&search=" + UrlEncodeComponent(query)));
+        std::string body;
+        std::string err;
+        if (WinHttpGetHttps(L"rscripts.net", Utf8ToWide(path), body, err))
+        {
+            const json root = json::parse(body, nullptr, false);
+            if (!root.is_discarded() && root.is_object())
+            {
+                if (root.contains("info") && root["info"].is_object())
+                    totalPages = std::max(totalPages, getInt(root["info"], "totalPages"));
+                if (root.contains("scripts") && root["scripts"].is_array())
+                {
+                    for (const auto& it : root["scripts"])
+                    {
+                        if (!it.is_object())
+                            continue;
+                        std::string title = getString(it, "title");
+                        if (title.empty())
+                            title = "Untitled";
+                        const std::string slug = getString(it, "slug");
+                        std::string gameName, gameImg;
+                        if (it.contains("game") && it["game"].is_object())
+                        {
+                            gameName = getString(it["game"], "title");
+                            gameImg = getString(it["game"], "imgurl");
+                        }
+                        std::string author;
+                        bool verified = false;
+                        if (it.contains("user") && it["user"].is_object())
+                        {
+                            author = getString(it["user"], "username");
+                            verified = getBool(it["user"], "verified");
+                        }
+                        std::string image = getString(it, "image");
+                        if (image.empty())
+                            image = gameImg;
+                        std::string raw = getString(it, "rawScript");
+                        if (raw.rfind("http", 0) != 0)
+                            raw.clear();
+                        std::string source = raw.empty()
+                                                 ? std::string{}
+                                                 : ("loadstring(game:HttpGet(\"" + raw + "\"))()");
+                        const bool isKey = getBool(it, "keySystem");
+                        items.push_back(json{{"title", title},
+                                             {"game", gameName},
+                                             {"author", author},
+                                             {"slug", slug},
+                                             {"source", source},
+                                             {"image", image},
+                                             {"views", getInt(it, "views")},
+                                             {"likes", getInt(it, "likes")},
+                                             {"executes", 0},
+                                             {"description", getString(it, "description")},
+                                             {"createdAt", getString(it, "createdAt")},
+                                             {"provider", "RScripts"},
+                                             {"source_url", raw},
+                                             {"verified", verified},
+                                             {"key", isKey},
+                                             {"keyless", !isKey},
+                                             {"patched", false}});
+                    }
+                }
+            }
+        }
+    }
+    // HaxHell
+    {
+        const std::string path = "/api/v1/scripts?page=" + std::to_string(page) +
+                                 (query.empty() ? std::string{} : ("&search=" + UrlEncodeComponent(query)));
+        std::string body;
+        std::string err;
+        if (WinHttpGetHttps(L"haxhell.com", Utf8ToWide(path), body, err))
+        {
+            const json root = json::parse(body, nullptr, false);
+            if (!root.is_discarded() && root.is_object())
+            {
+                if (root.contains("pagination") && root["pagination"].is_object())
+                    totalPages = std::max(totalPages, getInt(root["pagination"], "totalPages"));
+                if (root.contains("data") && root["data"].is_array())
+                {
+                    for (const auto& it : root["data"])
+                    {
+                        if (!it.is_object())
+                            continue;
+                        std::string title = getString(it, "title");
+                        if (title.empty())
+                            title = "Untitled";
+                        const std::string slug = getString(it, "slug");
+                        std::string gameName;
+                        if (it.contains("game") && it["game"].is_object())
+                            gameName = getString(it["game"], "name");
+                        std::string author;
+                        if (it.contains("author") && it["author"].is_object())
+                            author = getString(it["author"], "username");
+                        int views = 0, likes = 0;
+                        if (it.contains("stats") && it["stats"].is_object())
+                        {
+                            views = getInt(it["stats"], "views");
+                            likes = getInt(it["stats"], "likes");
+                        }
+                        bool isKey = false, verified = false, patched = false;
+                        if (it.contains("flags") && it["flags"].is_object())
+                        {
+                            isKey = getBool(it["flags"], "keySystem");
+                            verified = getBool(it["flags"], "verified");
+                            patched = getBool(it["flags"], "patched");
+                        }
+                        std::string image;
+                        if (it.contains("media") && it["media"].is_object())
+                            image = getString(it["media"], "thumbnailUrl");
+                        std::string raw;
+                        if (!slug.empty())
+                            raw = "https://haxhell.com/api/raw/" + slug;
+                        std::string source = raw.empty()
+                                                 ? std::string{}
+                                                 : ("loadstring(game:HttpGet(\"" + raw + "\"))()");
+                        items.push_back(json{{"title", title},
+                                             {"game", gameName},
+                                             {"author", author},
+                                             {"slug", slug},
+                                             {"source", source},
+                                             {"image", image},
+                                             {"views", views},
+                                             {"likes", likes},
+                                             {"executes", 0},
+                                             {"description", getString(it, "description")},
+                                             {"createdAt", getString(it, "createdAt")},
+                                             {"provider", "HaxHell"},
+                                             {"source_url", raw},
+                                             {"verified", verified},
+                                             {"key", isKey},
+                                             {"keyless", !isKey},
+                                             {"patched", patched}});
+                    }
+                }
+            }
+        }
     }
     return json{{"page", page}, {"totalPages", totalPages}, {"items", items}};
 }

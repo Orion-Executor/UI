@@ -2061,6 +2061,7 @@
       executes: Number(it.executes || 0),
       description: String(it.description || ''),
       createdAt: String(it.createdAt || ''),
+      provider: String(it.provider || 'ScriptBlox'),
       verified: !!it.verified,
       key: !!it.key,
       keyless: it.keyless !== undefined ? !!it.keyless : !it.key,
