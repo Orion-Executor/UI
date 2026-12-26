@@ -2058,6 +2058,9 @@
       image: String(it.image || it.image_url || ''),
       views: Number(it.views || 0),
       likes: Number(it.likes || 0),
+      executes: Number(it.executes || 0),
+      description: String(it.description || ''),
+      createdAt: String(it.createdAt || ''),
       verified: !!it.verified,
       key: !!it.key,
       keyless: it.keyless !== undefined ? !!it.keyless : !it.key,
@@ -2103,6 +2106,19 @@
     });
   }
 
+  function scriptTimeAgo(iso) {
+    if (!iso) return '';
+    const t = Date.parse(iso);
+    if (!isFinite(t)) return '';
+    const d = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    if (d < 60) return d + ' seconds ago';
+    if (d < 3600) return Math.floor(d / 60) + ' minutes ago';
+    if (d < 86400) return Math.floor(d / 3600) + ' hours ago';
+    if (d < 86400 * 30) return Math.floor(d / 86400) + ' days ago';
+    if (d < 86400 * 365) return Math.floor(d / (86400 * 30)) + ' months ago';
+    return Math.floor(d / (86400 * 365)) + ' years ago';
+  }
+
   function browserCardHtml(item, idx, pos) {
     let badges = '';
     if (item.verified) badges += '<span class="bs-badge verified">VERIFIED</span>';
@@ -2118,6 +2134,8 @@
       '<div class="bs-thumb"><span class="mark">' + esc(initial) + '</span>' + img + '<div class="bs-badges">' + badges + '</div></div>' +
       '<div class="bs-title" title="' + esc(item.title) + '">' + esc(item.title) + '</div>' +
       '<div class="bs-meta">' + esc(meta) + '</div>' +
+      (item.description ? '<div class="bs-desc">' + esc(item.description) + '</div>' : '') +
+      '<div class="bs-stats"><span>◉ ' + formatCount(item.views) + '</span><span>▶ ' + formatCount(item.executes || 0) + '</span>' + (scriptTimeAgo(item.createdAt) ? '<span>○ ' + esc(scriptTimeAgo(item.createdAt)) + '</span>' : '') + '</div>' +
       '<div class="bs-footer"><span class="bs-views">' + formatCount(item.views) + ' views</span>' +
         '<button class="browser-btn" data-baction="save" data-bindex="' + idx + '">Save</button>' +
         '<button class="browser-btn" data-baction="open" data-bindex="' + idx + '">Open</button>' +

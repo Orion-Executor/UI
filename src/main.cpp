@@ -2306,6 +2306,9 @@ json BrowserFetchScriptBlox(const std::string& query, int page, std::string& err
                              {"image", image},
                              {"views", getInt(item, "views")},
                              {"likes", getInt(item, "likeCount")},
+                             {"executes", getInt(item, "executes")},
+                             {"description", getString(item, "description")},
+                             {"createdAt", getString(item, "createdAt")},
                              {"verified", getBool(item, "verified")},
                              {"key", isKey},
                              {"keyless", keyless},
@@ -5647,7 +5650,8 @@ class ControllerCreatedHandler final : public HandlerBase<ICoreWebView2CreateCor
 
 static bool IsTrustedAppUrl(const std::wstring& url)
 {
-    return url.rfind(L"https://orion.local/", 0) == 0;
+    return url.rfind(L"https://orion.local/", 0) == 0 || url.rfind(L"https://getorion.pages.dev/", 0) == 0 ||
+           url == L"https://getorion.pages.dev";
 }
 
 class WebMessageHandler final : public HandlerBase<ICoreWebView2WebMessageReceivedEventHandler>

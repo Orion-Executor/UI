@@ -2987,3 +2987,6 @@ input[type=range].slider::-webkit-slider-thumb {
 .setup-actions .spacer { flex: 1 1 auto; }
 .home-acc-note { padding: 6px 0 8px; }
 .home-emu-note { font-size: 10.5px; line-height: 1.4; color: var(--amber); word-break: break-word; }
+
+.bs-desc { margin-top: 3px; font-size: 11.5px; color: var(--text-muted); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.bs-stats { margin-top: 5px; display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-dim); }
