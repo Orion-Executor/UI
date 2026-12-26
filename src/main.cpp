@@ -5237,7 +5237,9 @@ void HandleWebMessage(const std::string& raw)
     else if (type == "browser:open")
     {
         const std::wstring url = Utf8ToWide(msg.value("url", std::string{}));
-        if (!url.empty())
+        // Only web URLs may leave the app; file:/shell schemes from a page
+        // (or injected string) would hand attacker input to ShellExecuteW.
+        if (url.rfind(L"http://", 0) == 0 || url.rfind(L"https://", 0) == 0)
             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
     else if (type == "thumb:gameicon")
@@ -5643,16 +5645,76 @@ class ControllerCreatedHandler final : public HandlerBase<ICoreWebView2CreateCor
     std::function<void(HRESULT, ICoreWebView2Controller*)> fn_;
 };
 
+static bool IsTrustedAppUrl(const std::wstring& url)
+{
+    return url.rfind(L"https://orion.local/", 0) == 0;
+}
+
 class WebMessageHandler final : public HandlerBase<ICoreWebView2WebMessageReceivedEventHandler>
 {
   public:
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) override
     {
+        if (!args)
+            return S_OK;
+        // Only the local embedded UI may call host RPCs; a remote page or an
+        // injected string must never reach accounts:copy-cookie.
+        LPWSTR source = nullptr;
+        if (SUCCEEDED(args->get_Source(&source)) && source)
+        {
+            const std::wstring src(source);
+            CoTaskMemFree(source);
+            if (!IsTrustedAppUrl(src))
+                return S_OK;
+        }
         LPWSTR raw = nullptr;
-        if (args && SUCCEEDED(args->get_WebMessageAsJson(&raw)) && raw)
+        if (SUCCEEDED(args->get_WebMessageAsJson(&raw)) && raw)
         {
             HandleWebMessage(WideToUtf8(raw));
             CoTaskMemFree(raw);
+        }
+        return S_OK;
+    }
+};
+
+class NavigationStartingHandler final : public HandlerBase<ICoreWebView2NavigationStartingEventHandler>
+{
+  public:
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) override
+    {
+        if (!args)
+            return S_OK;
+        LPWSTR uri = nullptr;
+        if (SUCCEEDED(args->get_Uri(&uri)) && uri)
+        {
+            const std::wstring url(uri);
+            CoTaskMemFree(uri);
+            if (!IsTrustedAppUrl(url))
+            {
+                args->put_Cancel(TRUE);
+                if (url.rfind(L"http://", 0) == 0 || url.rfind(L"https://", 0) == 0)
+                    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
+        return S_OK;
+    }
+};
+
+class NewWindowRequestedHandler final : public HandlerBase<ICoreWebView2NewWindowRequestedEventHandler>
+{
+  public:
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) override
+    {
+        if (!args)
+            return S_OK;
+        LPWSTR uri = nullptr;
+        if (SUCCEEDED(args->get_Uri(&uri)) && uri)
+        {
+            const std::wstring url(uri);
+            CoTaskMemFree(uri);
+            args->put_Handled(TRUE);
+            if (url.rfind(L"http://", 0) == 0 || url.rfind(L"https://", 0) == 0)
+                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
         return S_OK;
     }
@@ -5768,6 +5830,10 @@ void InitializeWebView()
 
                                         EventRegistrationToken token{};
                                         webview->add_WebMessageReceived(new WebMessageHandler(), &token);
+                                        EventRegistrationToken navToken{};
+                                        webview->add_NavigationStarting(new NavigationStartingHandler(), &navToken);
+                                        EventRegistrationToken newWindowToken{};
+                                        webview->add_NewWindowRequested(new NewWindowRequestedHandler(), &newWindowToken);
 
                                         Microsoft::WRL::ComPtr<ICoreWebView2_3> webview3;
                                         if (SUCCEEDED(webview->QueryInterface(IID_PPV_ARGS(&webview3))) && webview3)
